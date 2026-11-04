@@ -1,0 +1,6 @@
+# Speech-to-text (MIT). Pulls CTranslate2 + PyAV (decodes the browser's webm/opus without a separate ffmpeg).
+faster-whisper==1.2.1
+# Text-to-speech, Kokoro via ONNX Runtime (CPU-friendly on Windows). Model files are downloaded separately — see JARVIS_SETUP_WINDOWS.md.
+kokoro-onnx==0.6.1
+numpy
+# Piper is GPL-3.0: install it as a separate executable if you prefer it; it is never imported here.

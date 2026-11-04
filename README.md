@@ -4,6 +4,16 @@ NEXUS is a personal intelligence operating system. It is built around one loop: 
 
 All features work without AI credentials. An optional AI provider can be plugged in behind the same interface as the rules, and it gets scored by the same eval harness (`src/intel/ai.js`).
 
+## JARVIS mode
+
+`/jarvis.html` is a voice-enabled assistant that uses **the local model already on your PC** (Ollama, LM Studio, llama.cpp or any OpenAI-compatible server) and treats NEXUS as its memory:
+
+- answers cite your records
+- changes need your click
+- push-to-talk voice through a local sidecar
+
+Start with **JARVIS_SETUP_WINDOWS.md**, then read JARVIS_ARCHITECTURE.md, JARVIS_SECURITY.md and JARVIS_TESTING.md.
+
 ## Run it
 
 Requirements: Node 20+ and PostgreSQL 14+ (with the `pg_trgm` and `pgcrypto` extensions, which ship with Postgres).

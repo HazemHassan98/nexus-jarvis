@@ -545,7 +545,12 @@ async function route() {
   if (!fn) { view.innerHTML = `<div class="card">${empty('Page not found', 'That view does not exist.')}</div>`; return; }
   if (!view.dataset.loaded || view.dataset.route !== name) loading();
   view.dataset.route = name;
-  try { await fn(new URLSearchParams(qs || '')); view.dataset.loaded = '1'; }
+  try {
+    const params = new URLSearchParams(qs || '');
+    await fn(params); view.dataset.loaded = '1';
+    // Deep link from JARVIS citations: /#/?open=type:id
+    const open = params.get('open'); if (open && /^[a-z_]+:[0-9a-f-]{36}$/.test(open)) { const [t, i] = open.split(':'); openRecord(t, i); }
+  }
   catch (e) { if (e.message !== 'Sign in required') view.innerHTML = `<div class="error-box"><b>Could not load this view.</b><br>${esc(e.message)}<br><button class="btn sm" data-action="retry" style="margin-top:8px">Retry</button></div>`; }
 }
 const refreshBadges = async () => { try { const d = await api('GET', '/dashboard'); $('#nav-inbox').textContent = d.counts.inbox_new + d.counts.proposals || ''; $('#nav-radar').textContent = d.counts.open_recs || ''; } catch {} };
