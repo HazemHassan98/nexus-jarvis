@@ -35,3 +35,9 @@ Browser (vanilla JS SPA, no build)  ──HTTP/JSON──►  Express API (src/s
 3. **Review.** You accept a proposal (it becomes a task linked to its source) or reject it (logged for eval).
 4. **Radar.** 9 SQL rules run over the current state: overdue tasks, repeated deferral, stale project, decision awaiting, application with no response, unconverted request or commitment, automation noise, meeting series without notes, and priority conflicts.
 5. **Briefing.** Reruns the radar, then scores candidates with visible reasons (overdue > near-due > untracked commitment or deadline > decision review > P1 radar item). It takes the top 3 and never pads.
+
+## JARVIS layer
+
+The conversational assistant runs in the same Node process. It's mounted by `src/assistant/index.js`: HTTP under `/api/assistant`, `/api/voice` and `/api/notifications`, plus a WebSocket at `/ws/assistant`. It reads and writes NEXUS only through the existing services, so every change it makes passes the same validation, transactions and audit log as a change you make in the UI. Design, tool registry, provider adapters and security controls are in **JARVIS_ARCHITECTURE.md** and **JARVIS_SECURITY.md**.
+
+Configuration is read from the environment. `src/env.js` loads `.env` at startup, and variables already set in the shell always take precedence.

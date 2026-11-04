@@ -1,3 +1,4 @@
+require('./env');
 const { Pool } = require('pg');
 const url = process.env.DATABASE_URL || 'postgres://nexus:nexus@localhost:5432/nexus';
 const pool = new Pool({ connectionString: url, max: 10 });

@@ -28,3 +28,14 @@ Ordered by how much each item improves the core loop. Each item states what it w
 - The e2e test covers one happy path plus validation via the API. No accessibility audit has been run yet.
 - Search uses `english` stemming for user records and `simple` for imported mail. Mixed Arabic/English text works through `simple` but isn't stemmed.
 - "Related" suggestions are word overlap only.
+
+## Needs the owner (cannot be done from the build session)
+
+- Confirm the golden labels (the judgment calls are listed in TESTING.md), then run the 30-day hold-out eval.
+- Mark each backtest finding as slipped or not slipped.
+- Run JARVIS against your real model: `scripts\windows\discover.ps1`, then `npm run assistant:bench`, then the 8-step check in JARVIS_TESTING.md.
+- Push the repository to GitHub and open the pull request. No remote is attached yet.
+
+## JARVIS next steps
+
+See JARVIS_ARCHITECTURE.md → Roadmap: wake word (opt-in), allowlisted applications, streamed TTS audio, semantic retrieval via local embeddings, and OS notifications.

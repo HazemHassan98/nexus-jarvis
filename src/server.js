@@ -1,3 +1,4 @@
+require('./env');   // must run before any process.env read below
 const express = require('express');
 const path = require('path');
 const crypto = require('crypto');

@@ -29,3 +29,10 @@ Deleting a record writes its full snapshot to `activity_event` first, so data is
 ## "Belongs to project"
 
 There are two mechanisms, deliberately reconciled. `project_id` on task, note and decision is the primary membership. Linking a record to a project through `relationship` also sets `project_id` if it was empty. The related panel and the graph show both, de-duplicated.
+
+## Later migrations
+
+| Migration | Adds |
+|---|---|
+| `002_decision_extraction` | `extraction.decision_id`, so rules also analyse text written in decisions. The one-source CHECK now covers four source columns. |
+| `003_assistant` | JARVIS tables: `assistant_setting`, `conversation`, `message` (with `citations`, `tool_calls`, `status`, `metrics`, `source`), `tool_call` (an audit row for **every** tool request, including denied and rejected ones), and `notification`. Details are in JARVIS_ARCHITECTURE.md → Data model. |
