@@ -2,6 +2,9 @@
 const { pool } = require('../src/db');
 const { createApp } = require('../src/server');
 async function reset() {
+  // Safety: tests TRUNCATE. Refuse unless the target database is explicitly a test database.
+  const db = (await pool.query('SELECT current_database() d')).rows[0].d;
+  if (!/_test$/.test(db)) throw new Error(`Refusing to wipe database "${db}": tests only run against a *_test database (set TEST_DATABASE_URL).`);
   await pool.query('TRUNCATE recommendation, extraction, relationship, task, note, decision, inbox_item, project, source_record, daily_briefing CASCADE');
 }
 async function start() {

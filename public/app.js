@@ -26,14 +26,26 @@ async function api(method, path, body) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const detail = data.issues ? ': ' + data.issues.map(i => `${i.path || 'value'} ${i.message}`).join('; ') : '';
-    throw Object.assign(new Error((data.error || `Request failed (${res.status})`) + detail), { status: res.status });
+    throw Object.assign(new Error((data.error || `Request failed (${res.status})`) + detail), { status: res.status, issues: data.issues });
   }
   return data;
 }
-function toast(msg, err = false) {
-  const t = document.createElement('div'); t.className = 'toast' + (err ? ' err' : ''); t.textContent = msg;
-  $('#toasts').append(t); setTimeout(() => t.remove(), err ? 6000 : 2800);
+function toast(msg, err = false, action = null) {
+  const t = document.createElement('div'); t.className = 'toast' + (err ? ' err' : ''); t.setAttribute('role', err ? 'alert' : 'status');
+  const span = document.createElement('span'); span.textContent = msg; t.append(span);
+  if (action) { $$('#toasts .toast.has-action').forEach(x => x.remove()); t.classList.add('has-action'); const b = document.createElement('button'); b.textContent = action.label; b.onclick = () => { t.remove(); action.run(); }; t.append(b); }
+  $('#toasts').append(t); setTimeout(() => t.remove(), action ? 7000 : err ? 6000 : 2800);
 }
+/** Mark fields invalid from a 400 response's zod issues; returns true if any field was marked. */
+function showFieldErrors(form, err) {
+  $$('.field-error', form).forEach(x => x.remove()); $$('.invalid', form).forEach(x => x.classList.remove('invalid'));
+  let any = false;
+  for (const i of err.issues || []) { const el = form.elements[i.path]; if (!el) continue; any = true; el.classList.add('invalid');
+    const m = document.createElement('span'); m.className = 'field-error'; m.textContent = i.message; el.after(m); }
+  return any;
+}
+/** Run an async submit with the button disabled (prevents duplicate records from double clicks). */
+async function busy(btn, fn) { if (btn?.getAttribute('aria-busy') === 'true') return; btn?.setAttribute('aria-busy', 'true'); try { return await fn(); } finally { btn?.removeAttribute('aria-busy'); } }
 const safe = fn => async (...a) => { try { return await fn(...a); } catch (e) { if (e.message !== 'Sign in required') toast(e.message, true); } };
 
 let projectsCache = [];
@@ -72,22 +84,45 @@ function showLogin() {
 }
 
 // ---------- Quick capture ----------
+/** Capture syntax: "task: …" / "note: …" / "idea: …" / "decision: …" / "project: …", "@Project", "!1".."!4". Dates in a task ("by Friday") are parsed server-side. */
+// "Idea:" is deliberately NOT a command: people start thoughts that way and expect them to land in the Inbox.
+const PREFIX = { task: 'task', t: 'task', todo: 'task', note: 'note', n: 'note', decision: 'decision', d: 'decision', project: 'project', p: 'project' };
+function parseCapture(raw) {
+  let text = raw.trim(), target = null, kind, project = null, priority;
+  const m = /^(task|todo|t|note|n|decision|d|project|p):\s*/i.exec(text);
+  if (m) { target = PREFIX[m[1].toLowerCase()]; text = text.slice(m[0].length); }
+  const pm = /(^|\s)@([\p{L}\p{N}_-]+)/u.exec(text);
+  if (pm) { const name = pm[2].toLowerCase(); project = projectsCache.find(p => p.status !== 'archived' && p.name.toLowerCase().replace(/\s+/g, '').startsWith(name)) || null; if (project) text = (text.slice(0, pm.index) + text.slice(pm.index + pm[0].length)).trim(); }
+  const pr = /(^|\s)!([1-4])(?=\s|$)/.exec(text);
+  if (pr) { priority = Number(pr[2]); text = (text.slice(0, pr.index) + text.slice(pr.index + pr[0].length)).trim(); if (!target) target = 'task'; }
+  return { text, target, kind, project, priority };
+}
 function openCapture(prefill = '') {
-  modal(`<form class="capture"><div class="modal-h"><span>Quick capture</span><span class="muted small">Anything: idea, task, thought, link</span></div>
-    <textarea name="content" placeholder="e.g. I need to send the migration plan to the client by Thursday" required maxlength="20000">${esc(prefill)}</textarea>
-    <div class="modal-f"><span class="muted small"><kbd>⌘</kbd>+<kbd>Enter</kbd> save · <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>Enter</kbd> save as task</span>
-    <span class="row"><button type="button" class="btn" data-as="task">Save as task</button><button class="btn primary">Save to Inbox</button></span></div></form>`, {
+  loadProjects().catch(() => {});
+  modal(`<form class="capture"><div class="modal-h"><span>Quick capture</span><span class="muted small">Enter saves to Inbox · ⇧Enter new line</span></div>
+    <textarea name="content" aria-label="Capture" placeholder="Type anything. Optional: task: / note: / decision:  ·  @Project  ·  !1–!4  ·  “by Friday”" maxlength="20000">${esc(prefill)}</textarea>
+    <div class="capture-hint" id="cap-hint"></div>
+    <div class="modal-f"><span class="muted small"><kbd>Enter</kbd> save · <kbd>⌘</kbd><kbd>Enter</kbd> save as task</span>
+    <span class="row"><button type="button" class="btn" data-as="task">Save as task</button><button class="btn primary">Save</button></span></div></form>`, {
     onMount: m => {
-      const ta = $('textarea', m); ta.focus();
-      const save = safe(async asTask => {
-        const content = ta.value.trim(); if (!content) return ta.focus();
-        const item = await api('POST', '/inbox', { content });
-        if (asTask) { const r = await api('POST', `/inbox/${item.id}/convert`, { target: 'task' }); toast('Task created'); closeModal(); refreshBadges(); route(); openRecord('task', r.record.id); }
-        else { toast('Captured to Inbox'); closeModal(); refreshBadges(); route(); }
-      });
+      const ta = $('textarea', m), hint = $('#cap-hint', m); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+      const draw = () => { const c = parseCapture(ta.value);
+        hint.innerHTML = ta.value.trim() ? `→ <span class="pill accent">${esc(c.target ? (c.kind === 'idea' ? 'Idea' : TYPE_LABEL[c.target]) : 'Inbox')}</span>${c.project ? `<span class="pill">▤ ${esc(c.project.name)}</span>` : ''}${c.priority ? pri(c.priority) : ''}` : ''; };
+      ta.addEventListener('input', draw); draw();
+      const save = asTask => busy($('button.primary', m), safe(async () => {
+        const c = parseCapture(ta.value); if (!c.text) { ta.classList.add('invalid'); ta.focus(); return toast('Type something to capture', true); }
+        const target = asTask ? 'task' : c.target;
+        const item = await api('POST', '/inbox', { content: c.text });
+        closeModal(); refreshBadges();
+        if (!target) { toast('Captured to Inbox', false, { label: 'Undo', run: safe(async () => { await api('DELETE', `/inbox/${item.id}`); toast('Removed'); refreshBadges(); route(); }) }); return route(); }
+        const r = await api('POST', `/inbox/${item.id}/convert`, { target, project_id: c.project?.id, priority: target === 'task' ? c.priority : undefined, kind: c.kind });
+        toast(`${c.kind === 'idea' ? 'Idea' : TYPE_LABEL[target]} created${c.project ? ' in ' + c.project.name : ''}${r.parsed ? ` · due ${fmtDate(r.parsed.due_date)} (from “${r.parsed.from_text}”)` : ''}`, false,
+          { label: 'Open', run: () => openRecord(target, r.record.id) });
+        route();
+      }));
       $('form', m).addEventListener('submit', e => { e.preventDefault(); save(false); });
       $('[data-as=task]', m).addEventListener('click', () => save(true));
-      ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(e.shiftKey); } });
+      ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); save(e.metaKey || e.ctrlKey); } });
     },
   });
 }
@@ -160,6 +195,12 @@ const FORMS = {
     <label class="field">Review by<input type="date" name="review_by" value="${esc(d.review_by ? String(d.review_by).slice(0, 10) : '')}"></label>
     <label class="field">Project<select name="project_id">${projectOptions(d.project_id)}</select></label></div>`,
 };
+/** Decided decisions need an outcome: make the field required in the form itself. */
+function wireDecisionForm(f) {
+  const st = f.elements.status, out = f.elements.outcome; if (!st || !out) return;
+  const sync = () => { out.required = st.value === 'decided'; out.placeholder = out.required ? 'Required: what did you decide?' : ''; };
+  st.addEventListener('change', sync); sync();
+}
 function formData(form) {
   const o = {};
   for (const [k, v] of new FormData(form)) {
@@ -174,8 +215,12 @@ async function openCreate(type, defaults = {}) {
   modal(`<form><div class="modal-h">New ${TYPE_LABEL[type].toLowerCase()}</div><div class="modal-b">${FORMS[type](defaults)}</div>
     <div class="modal-f"><span class="muted small"><kbd>⌘</kbd>+<kbd>Enter</kbd> to save</span><button class="btn primary">Create</button></div></form>`, {
     onMount: m => {
-      const f = $('form', m); $('input,textarea', f).focus();
-      const submit = safe(async () => { const r = await api('POST', `/${PLURAL[type]}`, formData(f)); toast(`${TYPE_LABEL[type]} created`); closeModal(); await route(); openRecord(type, r.id); });
+      const f = $('form', m); $('input,textarea', f).focus(); wireDecisionForm(f);
+      const submit = () => busy($('button.primary', f), async () => {
+        if (!f.reportValidity()) return;
+        try { const r = await api('POST', `/${PLURAL[type]}`, formData(f)); toast(`${TYPE_LABEL[type]} created`); closeModal(); await route(); openRecord(type, r.id); }
+        catch (e) { if (!showFieldErrors(f, e)) toast(e.message, true); }
+      });
       f.addEventListener('submit', e => { e.preventDefault(); submit(); });
       f.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); } });
     },
@@ -192,7 +237,7 @@ const openRecord = safe(async (type, id) => {
   let body = '';
   if (editable) {
     body = `<form id="rec-form" class="modal-b" style="padding:0">${FORMS[type](rec)}<div class="row"><button class="btn primary">Save changes</button>
-      ${type === 'task' && rec.status !== 'done' ? '<button type="button" class="btn" data-act="done">✓ Mark done</button>' : ''}
+      ${type === 'task' && rec.status !== 'done' ? '<button type="button" class="btn" data-act="done">✓ Mark done</button>' : ''}<span class="save-state" id="save-state">Changes save automatically</span>
       <span class="grow"></span><button type="button" class="btn danger" data-act="delete">Delete</button></div></form>`;
   } else if (type === 'source_record') {
     const ex = (await api('GET', '/extractions?status=proposed')).concat(await api('GET', '/extractions?status=accepted')).filter(e => e.source_id === id);
@@ -212,7 +257,7 @@ const openRecord = safe(async (type, id) => {
   const linkTargets = ['project', 'task', 'note', 'decision'];
   drawer.innerHTML = `<button class="ghost close" data-act="close" aria-label="Close">✕</button>
     <div class="muted small"><span class="type-${type}">${TYPE_ICON[type]}</span> ${TYPE_LABEL[type]} · created ${esc(ago(rec.created_at || rec.captured_at || rec.imported_at))}</div>
-    <h2>${esc(title)}</h2>${body}
+    <h2 class="${editable ? 'sr-only' : ''}">${esc(title)}</h2>${body}
     <div class="section-t">Linked (${rel.linked.length})</div>
     ${rel.linked.length ? `<div class="list">${rel.linked.map(l => `<div class="item" data-open="${l.type}:${l.id}"><span class="type-${l.type}">${TYPE_ICON[l.type]}</span><span class="t">${esc(l.label)}</span><span class="meta"><span class="pill">${esc(l.kind.replace(/_/g, ' '))}</span>${l.edge_id ? `<button class="ghost small" data-unlink="${l.edge_id}" title="Remove link">✕</button>` : ''}</span></div>`).join('')}</div>` : '<div class="muted small">Nothing linked yet.</div>'}
     <form id="link-form" class="row" style="margin-top:8px"><select name="target" class="grow" aria-label="Link to"><option value="">Link to…</option>
@@ -222,7 +267,25 @@ const openRecord = safe(async (type, id) => {
     ${rel.suggestions.length ? `<div class="section-t">Possibly related · word overlap, not confirmed</div><div class="list">${rel.suggestions.map(s => `<div class="item"><span class="type-${s.type}">${TYPE_ICON[s.type]}</span><span class="t" data-open="${s.type}:${s.id}">${esc(s.label)}</span>${linkTargets.includes(s.type) || s.type === 'source_record' ? `<button class="btn sm" data-link="${s.type}:${s.id}">Link</button>` : ''}</div>`).join('')}</div>` : ''}`;
   drawer.dataset.type = type; drawer.dataset.id = id;
   const f = $('#rec-form', drawer);
-  if (f) f.addEventListener('submit', safe(async e => { e.preventDefault(); await api('PATCH', `/${PLURAL[type]}/${id}`, formData(f)); toast('Saved'); route(); openRecord(type, id); }));
+  if (f) {
+    // Title field doubles as the heading; selects/dates save on change, text on blur; button / ⌘Enter saves explicitly.
+    const tf = f.elements.title || f.elements.name; if (tf) { tf.classList.add('title-input'); tf.closest('label').replaceWith(tf); }
+    wireDecisionForm(f);
+    const state = $('#save-state', drawer);
+    let last = JSON.stringify(formData(f));
+    const persist = async (explicit) => {
+      const data = formData(f), j = JSON.stringify(data);
+      if (j === last && !explicit) return;
+      if (!f.checkValidity()) { if (explicit) f.reportValidity(); return; }
+      state.textContent = 'Saving…';
+      try { await api('PATCH', `/${PLURAL[type]}/${id}`, data); last = j; showFieldErrors(f, {}); state.textContent = '✓ Synced'; if (explicit) toast('Saved'); route(); }
+      catch (e) { state.textContent = 'Not saved'; if (!showFieldErrors(f, e)) toast(e.message, true); }
+    };
+    f.addEventListener('change', e => { if (e.target.matches('select, input[type=date]')) persist(false); });
+    f.addEventListener('focusout', e => { if (e.target.matches('input[type=text], textarea')) persist(false); });
+    f.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); persist(true); } });
+    f.addEventListener('submit', e => { e.preventDefault(); busy($('button.primary', f), () => persist(true)); });
+  }
   const doLink = safe(async (tt, tid) => { await api('POST', '/links', { from_type: type, from_id: id, to_type: tt, to_id: tid }); toast('Linked'); route(); openRecord(type, id); });
   $('#link-form', drawer).addEventListener('submit', safe(async e => {
     e.preventDefault(); const fd = new FormData(e.target);
@@ -234,13 +297,20 @@ const openRecord = safe(async (type, id) => {
   drawer.onclick = safe(async e => {
     const a = e.target.closest('[data-act],[data-open],[data-link],[data-unlink],[data-convert]'); if (!a) return;
     if (a.dataset.act === 'close') return closeDrawer();
-    if (a.dataset.act === 'done') { await api('PATCH', `/tasks/${id}`, { status: 'done' }); toast('Done ✓'); route(); return openRecord(type, id); }
+    if (a.dataset.act === 'done') { await completeTask(id, rec.status); return openRecord(type, id); }
     if (a.dataset.act === 'delete') { if (!confirm(`Delete this ${TYPE_LABEL[type].toLowerCase()}? This is logged but cannot be undone.`)) return; await api('DELETE', `/${PLURAL[type]}/${id}`); toast('Deleted'); closeDrawer(); return route(); }
     if (a.dataset.unlink) { e.stopPropagation(); await api('DELETE', `/links/${a.dataset.unlink}`); toast('Link removed'); route(); return openRecord(type, id); }
     if (a.dataset.link) { const [t, i] = a.dataset.link.split(':'); return doLink(t, i); }
     if (a.dataset.convert) { const r = await api('POST', `/inbox/${id}/convert`, { target: a.dataset.convert }); toast(`Converted to ${a.dataset.convert}`); refreshBadges(); route(); return openRecord(a.dataset.convert, r.record.id); }
     if (a.dataset.open) { const [t, i] = a.dataset.open.split(':'); openRecord(t, i); }
   });
+});
+
+const completeTask = safe(async (id, prev) => {
+  const to = prev === 'done' ? 'todo' : 'done';
+  await api('PATCH', `/tasks/${id}`, { status: to });
+  toast(to === 'done' ? 'Done ✓' : 'Reopened', false, { label: 'Undo', run: safe(async () => { await api('PATCH', `/tasks/${id}`, { status: prev || 'todo' }); route(); }) });
+  route(); refreshBadges();
 });
 
 // ---------- Views ----------
@@ -250,11 +320,19 @@ const taskRow = t => `<div class="item" data-open="task:${t.id}"><button class="
   <span class="t" style="${t.status === 'done' ? 'text-decoration:line-through;color:var(--text-3)' : ''}">${esc(t.title)}</span>
   <span class="meta">${t.project_id && projectName(t.project_id) ? `<span class="hide-sm">${esc(projectName(t.project_id))}</span>` : ''}${t.status !== 'todo' && t.status !== 'done' ? `<span class="pill">${esc(t.status.replace('_', ' '))}</span>` : ''}${t.due_date ? `<span class="pill ${dueCls(t.due_date)}">${esc(fmtDate(t.due_date))}</span>` : ''}${pri(t.priority)}</span></div>`;
 const evidenceLinks = ev => `<div class="evidence">${(ev || []).map(e => `<a href="#" data-open="${e.type}:${e.id}" title="${esc(TYPE_LABEL[e.type])}">${TYPE_ICON[e.type] || ''} ${esc(e.label)}</a>`).join('')}</div>`;
+const ROLE_LABEL = { statement: 'states it', open_work: 'open work', decided_constraint: 'decided' };
+const primaryAction = r => {
+  const work = r.evidence.find(e => e.role === 'open_work'), stmt = r.evidence.find(e => e.role === 'statement');
+  if (work) return `<button class="btn sm primary" data-open="task:${work.id}">Open task</button>`;
+  if (stmt) return `<button class="btn sm primary" data-newtask="${esc(r.title.replace(/^Unresolved( in [^:]+)?: /, 'Resolve: '))}">Create task</button>`;
+  const e = r.evidence[0]; return e ? `<button class="btn sm primary" data-open="${e.type}:${e.id}">Open ${esc((TYPE_LABEL[e.type] || 'record').toLowerCase())}</button>` : '';
+};
 const recCard = r => `<div class="rec" data-rec="${r.id}"><h4>${pri(r.priority)} ${esc(r.title)} ${r.status !== 'open' ? `<span class="pill">${esc(r.status)}</span>` : ''}</h4>
   <p>${esc(r.explanation)}</p><div class="next"><b>Suggested next action:</b> ${esc(r.suggested_action)}</div>
-  <div class="row"><span class="small muted">Evidence:</span>${evidenceLinks(r.evidence)}</div>
-  <div class="row"><span class="spec">${esc(r.rule_id)}</span><span class="grow"></span>
-   ${r.status === 'open' ? `<button class="btn sm" data-fb="accepted">✓ Useful</button><button class="btn sm" data-fb="snoozed">Snooze 7d</button><button class="btn sm" data-fb="dismissed">Dismiss…</button>` : `<button class="btn sm" data-fb="open">Reopen</button>`}</div></div>`;
+  <div class="row"><span class="small muted">Evidence:</span><div class="evidence">${(r.evidence || []).map(e => `<a href="#" data-open="${e.type}:${e.id}" title="${esc(TYPE_LABEL[e.type])}">${TYPE_ICON[e.type] || ''} ${esc(e.label)}${e.role ? ` <span class="muted">· ${esc(ROLE_LABEL[e.role] || e.role)}</span>` : ''}</a>`).join('')}</div></div>
+  <div class="row"><span class="pill" title="Generated by a rule from your records — an interpretation, not a record">◇ interpretation · <span class="spec">${esc(r.rule_id)}</span></span><span class="grow"></span>
+   ${r.status === 'open' ? `${primaryAction(r)}<button class="btn sm" data-fb="accepted">✓ Useful</button><button class="btn sm" data-fb="snoozed">Snooze 7d</button><button class="btn sm" data-fb="dismissed">Dismiss</button>` : `<button class="btn sm" data-fb="open">Reopen</button>`}</div>
+  <div class="chips" data-reasons hidden><span class="small muted">Why dismiss?</span>${['Not relevant', 'Wrong / misread', 'Already handled', 'Too noisy'].map(x => `<button class="chip" data-reason="${esc(x)}">${esc(x)}</button>`).join('')}<button class="chip" data-reason="">Skip</button></div></div>`;
 
 const VIEWS = {};
 
@@ -265,28 +343,26 @@ VIEWS[''] = async () => {
   const b = d.briefing?.content;
   const max = Math.max(1, ...d.week.daily.map(x => x.n));
   const isEmpty = !d.counts.sources && !projectsCache.length && !d.upcoming.length && !d.overdue.length && !d.ideas.length;
-  view.innerHTML = `${isEmpty ? `<div class="notice" style="margin-bottom:14px"><b>Welcome to NEXUS.</b> Start by creating a project (<kbd>G P</kbd>), capturing an idea (<kbd>C</kbd>), or importing your mail/calendar export with <span class="mono">npm run import</span>.</div>` : ''}
+  const due = [...d.overdue, ...d.upcoming];
+  const stale = d.briefing && new Date(d.briefing.generated_at).toDateString() !== new Date().toDateString();
+  // Order = what needs attention first: priorities + radar, then due/decisions, then context. Empty cards collapse to one line.
+  view.innerHTML = `${isEmpty ? `<div class="notice" style="margin-bottom:14px"><b>Welcome to NEXUS.</b> Press <kbd>C</kbd> to capture anything — try <span class="mono">task: send deck to the client by Friday !2</span>. Create a project with <kbd>G</kbd><kbd>P</kbd> then <kbd>N</kbd>, or import mail with <span class="mono">npm run import</span>.</div>` : ''}
   <div class="grid">
-    <div class="card span-8"><div class="card-h"><h3>☀ Today's priorities</h3><span class="row">${d.briefing ? `<span class="muted small">briefing ${esc(ago(d.briefing.generated_at))}</span>` : ''}<a class="btn sm" href="#/briefing">Briefing →</a></span></div>
-      <div class="card-b">${b?.priorities?.length ? b.priorities.map((p, i) => `<div class="item" data-open="${p.type}:${p.id}"><span class="mono muted">${i + 1}</span><span class="stack"><span class="t">${esc(p.label)}</span><span class="why">${esc(p.why)}</span></span></div>`).join('')
-        : empty('No briefing yet', 'Generate one from your stored records.', ['Generate briefing', 'gen-brief'])}</div></div>
-    <div class="card span-4"><div class="card-h"><h3>Weekly progress</h3><span class="muted small">last 7 days</span></div><div class="grid" style="grid-template-columns:1fr 1fr;gap:0">
-      <div class="stat"><div class="n">${d.week.done7}</div><div class="l">tasks completed</div></div><div class="stat"><div class="n">${d.week.created7}</div><div class="l">tasks created</div></div>
-      <div class="stat"><div class="n">${d.week.notes7}</div><div class="l">notes written</div></div><div class="stat"><div class="n">${d.week.decided7}</div><div class="l">decisions made</div></div></div>
-      <div style="padding:0 16px 14px"><div class="spark" title="Tasks completed per day">${d.week.daily.map(x => `<i style="height:${Math.max(6, (x.n / max) * 100)}%" title="${esc(x.day)}: ${x.n}"></i>`).join('')}</div></div></div>
+    <div class="card span-8"><div class="card-h"><h3>☀ Today's priorities</h3><span class="row">${d.briefing ? `<span class="muted small">${stale ? '⚠ from ' + esc(fmtDate(d.briefing.generated_at)) : 'updated ' + esc(ago(d.briefing.generated_at))}</span>` : ''}<button class="btn sm" data-action="gen-brief" title="Regenerate from current records">↻</button><a class="btn sm" href="#/briefing">Briefing →</a></span></div>
+      <div class="card-b">${b?.priorities?.length ? b.priorities.map((p, i) => `<div class="item" data-open="${p.type}:${p.id}"><span class="mono muted">${i + 1}</span><span class="stack"><span class="t">${esc(p.label)}</span><span class="why">${esc(p.why)}</span></span><span class="pill hide-sm">${TYPE_LABEL[p.type]}</span></div>`).join('')
+        : empty(d.briefing ? 'Nothing qualified as a priority' : 'No briefing yet', d.briefing ? 'NEXUS only lists priorities your records support. Add due dates or capture commitments.' : 'Generate one from your stored records.', d.briefing ? null : ['Generate briefing', 'gen-brief'])}</div></div>
+    <div class="card span-4"><div class="card-h"><h3>◎ Radar</h3><a class="btn sm" href="#/radar">${d.counts.open_recs} open →</a></div><div class="card-b list">${d.recs.map(r => `<div class="item" data-href="#/radar"><span>${pri(r.priority)}</span><span class="t">${esc(r.title)}</span></div>`).join('') || '<div class="compact-empty">No open recommendations.</div>'}</div></div>
 
-    <div class="card span-4"><div class="card-h"><h3><span style="color:var(--red)">●</span> Overdue</h3><span class="pill ${d.overdue.length ? 'red' : ''}">${d.overdue.length}</span></div><div class="card-b list">${d.overdue.map(taskRow).join('') || empty('Nothing overdue', 'Tasks past their due date appear here.')}</div></div>
-    <div class="card span-4"><div class="card-h"><h3>Upcoming deadlines</h3><a class="btn sm" href="#/tasks">All →</a></div><div class="card-b list">${d.upcoming.map(taskRow).join('') || empty('No upcoming deadlines', 'Give tasks a due date to see them here.', ['New task', 'new-task'])}</div></div>
-    <div class="card span-4"><div class="card-h"><h3>Outstanding decisions</h3><a class="btn sm" href="#/decisions">All →</a></div><div class="card-b list">${d.decisions.map(x => `<div class="item" data-open="decision:${x.id}"><span class="type-decision">⚖</span><span class="t">${esc(x.title)}</span><span class="meta">${x.review_by ? `<span class="pill ${dueCls(x.review_by)}">review ${esc(fmtDate(x.review_by))}</span>` : esc(ago(x.created_at))}</span></div>`).join('') || empty('No open decisions', 'Record a decision to track its reasoning.', ['Record decision', 'new-decision'])}</div></div>
+    <div class="card span-6"><div class="card-h"><h3>Due ${d.overdue.length ? `<span class="pill red">${d.overdue.length} overdue</span>` : ''}</h3><a class="btn sm" href="#/tasks">Tasks →</a></div><div class="card-b list">${due.map(taskRow).join('') || '<div class="compact-empty">Nothing overdue or scheduled. Give a task a date — or write “by Friday” when capturing.</div>'}</div></div>
+    <div class="card span-6"><div class="card-h"><h3>Open decisions</h3><a class="btn sm" href="#/decisions">Journal →</a></div><div class="card-b list">${d.decisions.map(x => `<div class="item" data-open="decision:${x.id}"><span class="type-decision">⚖</span><span class="t">${esc(x.title)}</span><span class="meta">${x.review_by ? `<span class="pill ${dueCls(x.review_by)}">review ${esc(fmtDate(x.review_by))}</span>` : esc(ago(x.created_at))}</span></div>`).join('') || '<div class="compact-empty">No open decisions. <a href="#" data-action="new-decision">Record one</a> to keep its reasoning.</div>'}</div></div>
 
-    <div class="card span-6"><div class="card-h"><h3>Active projects</h3><a class="btn sm" href="#/projects">All →</a></div><div class="card-b list">${d.projects.map(p => { const tot = p.open_tasks + p.done_tasks; return `<div class="item" data-open="project:${p.id}"><span class="type-project">▤</span><span class="stack"><span class="t">${esc(p.name)}</span><span class="sub">${p.open_tasks} open · ${p.done_tasks} done · active ${esc(ago(p.last_activity_at))}</span></span><span class="meta"><span style="width:70px;height:5px;background:var(--bg-2);border-radius:4px;overflow:hidden;display:inline-block"><i style="display:block;height:100%;width:${tot ? (p.done_tasks / tot) * 100 : 0}%;background:var(--green)"></i></span>${pri(p.priority)}</span></div>`; }).join('') || empty('No active projects', 'Projects group tasks, notes and decisions.', ['New project', 'new-project'])}</div></div>
-    <div class="card span-6"><div class="card-h"><h3>◎ Latest recommendations</h3><a class="btn sm" href="#/radar">Radar →</a></div><div class="card-b list">${d.recs.map(r => `<div class="item" data-href="#/radar"><span>${pri(r.priority)}</span><span class="t">${esc(r.title)}</span><span class="spec hide-sm">${esc(r.rule_id)}</span></div>`).join('') || empty('No open recommendations', 'Run the radar after adding records.', ['Run radar', 'run-radar'])}</div></div>
+    <div class="card span-6"><div class="card-h"><h3>Active projects</h3><a class="btn sm" href="#/projects">All →</a></div><div class="card-b list">${d.projects.map(p => { const tot = p.open_tasks + p.done_tasks; return `<div class="item" data-open="project:${p.id}"><span class="type-project">▤</span><span class="stack"><span class="t">${esc(p.name)}</span><span class="sub">${p.open_tasks} open · ${p.done_tasks} done · active ${esc(ago(p.last_activity_at))}</span></span><span class="meta"><span style="width:70px;height:5px;background:var(--bg-2);border-radius:4px;overflow:hidden;display:inline-block" title="${tot ? Math.round(p.done_tasks / tot * 100) : 0}% done"><i style="display:block;height:100%;width:${tot ? (p.done_tasks / tot) * 100 : 0}%;background:var(--green)"></i></span></span></div>`; }).join('') || '<div class="compact-empty">No active projects. <a href="#" data-action="new-project">Create one</a> to group tasks, notes and decisions.</div>'}</div></div>
+    <div class="card span-6"><div class="card-h"><h3>Inbox</h3><a class="btn sm" href="#/inbox">${d.counts.inbox_new} new${d.counts.proposals ? ` · ${d.counts.proposals} proposals` : ''} →</a></div><div class="card-b list">${d.ideas.map(i => `<div class="item" data-open="inbox_item:${i.id}"><span class="type-inbox_item">⇣</span><span class="t">${esc(i.content)}</span><span class="meta">${esc(ago(i.captured_at))}</span></div>`).join('') || '<div class="compact-empty">Inbox zero. Press <kbd>C</kbd> anywhere to capture.</div>'}</div></div>
 
-    <div class="card span-6"><div class="card-h"><h3>Recently captured</h3><a class="btn sm" href="#/inbox">Inbox →</a></div><div class="card-b list">${d.ideas.map(i => `<div class="item" data-open="inbox_item:${i.id}"><span class="type-inbox_item">⇣</span><span class="t">${esc(i.content)}</span><span class="meta">${esc(ago(i.captured_at))}</span></div>`).join('') || empty('Inbox zero', 'Press C anywhere to capture a thought.', ['Capture', 'capture'])}</div></div>
-    <div class="card span-6"><div class="card-h"><h3>Data &amp; intelligence</h3></div><div class="card-b pad small">
-      <div class="row"><span class="grow">Imported source records</span><b>${d.counts.sources}</b></div>
-      <div class="row"><span class="grow">Rule proposals awaiting review</span><b>${d.counts.proposals}</b> <a class="btn sm" href="#/inbox?tab=proposals">Review</a></div>
-      <div class="row"><span class="grow">AI provider</span><span class="pill ${d.ai.enabled ? 'green' : ''}">${esc(d.ai.provider)}${d.ai.enabled ? '' : ' · rules only'}</span></div></div></div>
+    <div class="card span-12"><div class="row" style="padding:12px 16px;gap:28px">
+      <span class="small muted">Last 7 days</span><span><b>${d.week.done7}</b> <span class="muted small">done</span></span><span><b>${d.week.created7}</b> <span class="muted small">created</span></span><span><b>${d.week.notes7}</b> <span class="muted small">notes</span></span><span><b>${d.week.decided7}</b> <span class="muted small">decided</span></span>
+      <span class="spark" style="width:120px;margin:0" title="Tasks completed per day">${d.week.daily.map(x => `<i style="height:${Math.max(8, (x.n / max) * 100)}%" title="${esc(x.day)}: ${x.n}"></i>`).join('')}</span>
+      <span class="grow"></span><span class="small muted">${d.counts.sources} imported records · AI: ${esc(d.ai.provider)}${d.ai.enabled ? '' : ' (rules only)'}</span></div></div>
   </div>`;
 };
 
@@ -309,7 +385,7 @@ VIEWS.inbox = async (params) => {
     <div class="card"><div class="card-b list">${items.map(i => `<div class="item" data-open="inbox_item:${i.id}"><span class="type-inbox_item">⇣</span><span class="t">${esc(i.content)}</span><span class="meta"><span class="hide-sm">${esc(ago(i.captured_at))}</span>
       ${i.status === 'new' ? `<button class="btn sm" data-convert="${i.id}:task">→ Task</button><button class="btn sm" data-convert="${i.id}:note">→ Note</button><button class="btn sm hide-sm" data-convert="${i.id}:decision">→ Decision</button>` : `<span class="pill">${esc(i.status)}</span>`}</span></div>`).join('')
       || (tab === 'capture' ? empty('Inbox zero', 'Captured ideas land here until you turn them into tasks, notes, decisions or projects.') : empty('Nothing processed yet', ''))}</div></div></div>`;
-  $('#inline-capture')?.addEventListener('submit', safe(async e => { e.preventDefault(); const v = e.target.content.value.trim(); if (!v) return; await api('POST', '/inbox', { content: v }); toast('Captured'); refreshBadges(); route(); }));
+  $('#inline-capture')?.addEventListener('submit', safe(async e => { e.preventDefault(); const v = e.target.content.value.trim(); if (!v) { e.target.content.classList.add('invalid'); e.target.content.focus(); return toast('Type something to capture', true); } await busy($('button', e.target), () => api('POST', '/inbox', { content: v })); toast('Captured'); refreshBadges(); route(); }));
   $('#inline-capture input')?.focus();
 };
 
@@ -364,10 +440,12 @@ VIEWS.decisions = async () => {
 VIEWS.search = async (params) => {
   const q = params.get('q') || '';
   setCrumbs('Search', q ? `“${q}”` : ''); setActions('');
-  const res = q ? await api('GET', '/search?q=' + encodeURIComponent(q)) : [];
+  const ty = params.get('t') || '';
+  const res = q ? await api('GET', '/search?q=' + encodeURIComponent(q) + (ty ? '&types=' + ty : '')) : [];
   view.innerHTML = `<div class="view-narrow"><form id="sf" class="row" style="margin-bottom:14px"><input type="search" name="q" value="${esc(q)}" placeholder="Search projects, tasks, notes, decisions, inbox and imported mail…" class="grow" autofocus><button class="btn primary">Search</button></form>
-    ${q ? `<div class="card"><div class="card-h"><h3>${res.length} result${res.length === 1 ? '' : 's'}</h3><span class="muted small">Postgres full-text · trigram fallback</span></div><div class="card-b list">${res.map(r => `<div class="item" data-open="${r.type}:${r.id}"><span class="type-${r.type}">${TYPE_ICON[r.type]}</span><span class="stack"><span class="t">${esc(r.label)}</span><span class="sub t">${esc(r.snippet)}</span></span><span class="pill">${TYPE_LABEL[r.type]}</span></div>`).join('') || empty('No matches', 'Try fewer or different words.')}</div></div>` : ''}</div>`;
-  $('#sf').addEventListener('submit', e => { e.preventDefault(); location.hash = '#/search?q=' + encodeURIComponent(e.target.q.value.trim()); });
+    ${q ? `<div class="chips" style="margin-bottom:10px">${[['', 'All'], ['task', 'Tasks'], ['note', 'Notes'], ['decision', 'Decisions'], ['project', 'Projects'], ['inbox_item', 'Inbox'], ['source_record', 'Mail & calendar']].map(([v, l]) => `<a class="chip ${ty === v ? 'on' : ''}" href="#/search?q=${encodeURIComponent(q)}${v ? '&t=' + v : ''}">${l}</a>`).join('')}</div>
+    <div class="card"><div class="card-h"><h3>${res.length} result${res.length === 1 ? '' : 's'}</h3><span class="muted small">Postgres full-text · trigram fallback</span></div><div class="card-b list">${res.map(r => `<div class="item" data-open="${r.type}:${r.id}"><span class="type-${r.type}">${TYPE_ICON[r.type]}</span><span class="stack"><span class="t">${esc(r.label)}</span><span class="sub t">${esc(r.snippet)}</span></span><span class="pill">${TYPE_LABEL[r.type]}</span></div>`).join('') || empty('No matches', 'Try fewer or different words, or remove the type filter.')}</div></div>` : ''}</div>`;
+  $('#sf').addEventListener('submit', e => { e.preventDefault(); const h = '#/search?q=' + encodeURIComponent(e.target.q.value.trim()) + (ty ? '&t=' + ty : ''); if (location.hash === h) route(); else location.hash = h; });
 };
 
 VIEWS.radar = async (params) => {
@@ -377,7 +455,7 @@ VIEWS.radar = async (params) => {
   view.innerHTML = `<div class="grid"><div class="span-8"><div class="tabs">${['open', 'snoozed', 'accepted', 'dismissed', 'resolved'].map(s => `<button class="${st === s ? 'on' : ''}" data-rs="${s}">${s[0].toUpperCase() + s.slice(1)}</button>`).join('')}</div>
     <div class="card">${recs.map(recCard).join('') || empty(st === 'open' ? 'No open recommendations' : `Nothing ${st}`, st === 'open' ? 'The radar only reports what your stored records support. Add data or run it again.' : '', st === 'open' ? ['Run radar', 'run-radar'] : null)}</div></div>
     <div class="span-4"><div class="card"><div class="card-h"><h3>How the radar works</h3></div><div class="card-b pad small muted">Each recommendation comes from a named deterministic rule over your stored records and links to the records it is based on. It is an observation plus a suggestion, not a fact about the world outside NEXUS. Marking a recommendation <b>Useful</b> or <b>Dismiss</b> is recorded per rule so noisy rules can be found and demoted.</div></div>
-    <div class="card" style="margin-top:14px"><div class="card-h"><h3>Rule feedback</h3></div><div class="card-b" style="overflow-x:auto"><table class="tbl"><tr><th>Rule</th><th>Open</th><th>✓</th><th>✕</th><th>Dismiss %</th></tr>${stats.map(s => `<tr><td class="spec">${esc(s.rule_id)}</td><td>${s.open}</td><td>${s.accepted}</td><td>${s.dismissed}</td><td>${s.dismissal_rate == null ? '—' : Math.round(s.dismissal_rate * 100) + '%'}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No data yet</td></tr>'}</table></div></div></div></div>`;
+    <div class="card" style="margin-top:14px"><div class="card-h"><h3>Rule feedback</h3></div><div class="card-b" style="overflow-x:auto" tabindex="0" aria-label="Rule feedback table"><table class="tbl"><tr><th>Rule</th><th>Open</th><th>✓</th><th>✕</th><th>Dismiss %</th></tr>${stats.map(s => `<tr><td class="spec">${esc(s.rule_id)}</td><td>${s.open}</td><td>${s.accepted}</td><td>${s.dismissed}</td><td>${s.dismissal_rate == null ? '—' : Math.round(s.dismissal_rate * 100) + '%'}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No data yet</td></tr>'}</table></div></div></div></div>`;
 };
 
 VIEWS.briefing = async () => {
@@ -385,27 +463,37 @@ VIEWS.briefing = async () => {
   const b = await api('GET', '/briefing');
   if (!b) { view.innerHTML = `<div class="view-narrow"><div class="card">${empty('No briefing generated yet', 'A briefing is built only from records stored in NEXUS. Press refresh to generate one.', ['Generate briefing', 'gen-brief'])}</div></div>`; return; }
   const c = b.content, list = (xs, fn, e) => xs?.length ? `<div class="card-b list">${xs.map(fn).join('')}</div>` : `<div class="card-b pad muted small">${e}</div>`;
+  // Don't repeat what is already a priority.
+  const inP = new Set((c.priorities || []).map(p => p.id));
+  c.commitments = (c.commitments || []).filter(x => !inP.has(x.source_id));
+  c.recommendations = (c.recommendations || []).filter(r => !r.evidence.some(e => inP.has(e.id)));
   view.innerHTML = `<div class="view-narrow">
     <p class="muted small" style="margin-top:0">Generated ${esc(new Date(b.generated_at).toLocaleString())} from ${Object.entries(b.input_counts).map(([k, v]) => `${v} ${k}`).join(', ')}.</p>
     <div class="card" style="margin-bottom:14px"><div class="card-h"><h3>☀ Three suggested priorities</h3></div>
-      ${list(c.priorities, (p, i) => `<div class="item" data-open="${p.type}:${p.id}" style="padding:10px 12px"><span style="font-size:18px;font-weight:700;color:var(--accent);width:22px">${i + 1}</span><span class="stack"><span class="t" style="font-weight:600">${esc(p.label)}</span><span class="why">Why: ${esc(p.why)}</span></span><span class="pill">${TYPE_LABEL[p.type]}</span></div>`, 'Nothing qualified as a priority from stored data.')}
+      ${list(c.priorities, (p, i) => `<div class="item" data-open="${p.type}:${p.id}" style="padding:10px 12px"><span style="font-size:18px;font-weight:700;color:var(--accent);width:22px">${i + 1}</span><span class="stack"><span class="t" style="font-weight:600">${esc(p.label)}</span><span class="why">Why: ${esc(p.why)}</span></span><span class="pill">${TYPE_LABEL[p.type]}</span><span class="spec hide-sm" title="Interpretation generated by this rule">${esc(p.provenance?.rule_id || '')}</span></div>`, 'Nothing qualified as a priority from stored data.')}
       ${c.priorities_note ? `<div class="card-b pad small muted" style="border-top:1px solid var(--line)">${esc(c.priorities_note)}</div>` : ''}</div>
     <div class="grid">
       <div class="card span-6"><div class="card-h"><h3>Outstanding commitments</h3><span class="muted small">rule-detected, untracked</span></div>${list(c.commitments, x => `<div class="item" data-open="${x.source_type}:${x.source_id}"><span class="pill accent">${esc(x.type.replace(/_/g, ' '))}</span><span class="stack"><span class="t">${esc(x.label)}</span><span class="sub t">“${esc(x.text)}”</span></span>${x.due_date ? `<span class="pill ${dueCls(x.due_date)}">${esc(fmtDate(x.due_date))}</span>` : ''}</div>`, 'No untracked commitments detected.')}</div>
+      ${c.unresolved?.length ? `<div class="card span-12"><div class="card-h"><h3>Unresolved — your records say these are not done</h3><span class="muted small">rule-detected</span></div>${list(c.unresolved, u => `<div class="item" data-open="${u.record_type}:${u.record_id}"><span class="type-${u.record_type}">${TYPE_ICON[u.record_type]}</span><span class="stack"><span class="t">“${esc(u.text)}”</span><span class="sub">${TYPE_LABEL[u.record_type]} · ${esc(u.label)}</span></span></div>`, '')}</div>` : ''}
       <div class="card span-6"><div class="card-h"><h3>Overdue</h3></div>${list(c.overdue, x => `<div class="item" data-open="task:${x.id}"><span class="t">${esc(x.title)}</span><span class="pill red">${esc(fmtDate(x.due_date))}</span>${pri(x.priority)}</div>`, 'Nothing overdue.')}</div>
       <div class="card span-6"><div class="card-h"><h3>Upcoming deadlines (7 days)</h3></div>${list(c.upcoming, x => `<div class="item" data-open="task:${x.id}"><span class="t">${esc(x.title)}</span><span class="pill ${dueCls(x.due_date)}">${esc(fmtDate(x.due_date))}</span>${pri(x.priority)}</div>`, 'No task deadlines in the next 7 days.')}</div>
       <div class="card span-6"><div class="card-h"><h3>Unresolved decisions</h3></div>${list(c.decisions, x => `<div class="item" data-open="decision:${x.id}"><span class="type-decision">⚖</span><span class="t">${esc(x.title)}</span>${x.review_by ? `<span class="pill ${dueCls(x.review_by)}">${esc(fmtDate(x.review_by))}</span>` : ''}</div>`, 'No open decisions.')}</div>
-      <div class="card span-12"><div class="card-h"><h3>Relevant recommendations</h3><a class="btn sm" href="#/radar">Radar →</a></div>${c.recommendations?.length ? c.recommendations.map(r => `<div class="rec"><h4>${pri(r.priority)} ${esc(r.title)}</h4><div class="next"><b>Next:</b> ${esc(r.suggested_action)}</div>${evidenceLinks(r.evidence)}</div>`).join('') : '<div class="card-b pad muted small">No open recommendations.</div>'}</div>
+      <div class="card span-12"><div class="card-h"><h3>Other recommendations</h3><a class="btn sm" href="#/radar">Radar →</a></div>${c.recommendations?.length ? c.recommendations.map(r => `<div class="rec"><h4>${pri(r.priority)} ${esc(r.title)}</h4><div class="next"><b>Next:</b> ${esc(r.suggested_action)}</div>${evidenceLinks(r.evidence)}</div>`).join('') : '<div class="card-b pad muted small">Nothing beyond the priorities above.</div>'}</div>
     </div></div>`;
 };
 
 VIEWS.graph = async (params) => {
   setCrumbs('Context Graph'); setActions('');
-  const g = await api('GET', '/graph');
+  const g0 = await api('GET', '/graph');
+  const pf = params.get('p') || '';
+  const g = pf ? (() => { const keep = new Set([pf]); g0.links.forEach(l => { if (l.source === pf) keep.add(l.target); if (l.target === pf) keep.add(l.source); });
+    return { nodes: g0.nodes.filter(n => keep.has(n.id)), links: g0.links.filter(l => keep.has(l.source) && keep.has(l.target)) }; })() : g0;
   if (!g.nodes.length) { view.innerHTML = `<div class="card">${empty('Nothing to graph yet', 'Projects, tasks, notes, ideas and decisions appear here once they exist; links and project membership become edges.', ['New project', 'new-project'])}</div>`; return; }
   const COLORS = { project: 'var(--accent)', task: 'var(--blue)', note: 'var(--teal)', idea: 'var(--amber)', decision: 'var(--violet)' };
   const focus = params.get('focus');
-  view.innerHTML = `<div class="card graph-wrap"><div class="legend">${Object.entries(COLORS).map(([k, c]) => `<span><i class="dot" style="background:${c}"></i>${TYPE_LABEL[k]}</span>`).join('')}<span class="muted">· click a node to inspect · drag to pan · scroll to zoom</span></div><svg id="gsvg"></svg></div>`;
+  const projs = g0.nodes.filter(n => n.type === 'project');
+  view.innerHTML = `<div class="card graph-wrap"><div class="graph-tools"><select id="gproj" aria-label="Focus project"><option value="">All projects</option>${projs.map(p => `<option value="${p.id}" ${p.id === pf ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}</select></div><div class="legend">${Object.entries(COLORS).map(([k, c]) => `<span><i class="dot" style="background:${c}"></i>${TYPE_LABEL[k]}</span>`).join('')}<span class="muted">· click to inspect · hover for labels · drag/scroll</span></div><svg id="gsvg" role="img" aria-label="Context graph of ${g.nodes.length} records"></svg></div>`;
+  $('#gproj').addEventListener('change', e => { location.hash = '#/graph' + (e.target.value ? '?p=' + e.target.value : ''); });
   const svg = $('#gsvg'), W = svg.clientWidth || 900, H = svg.clientHeight || 600;
   const N = g.nodes.map((n, i) => ({ ...n, x: W / 2 + Math.cos(i) * (100 + i * 3), y: H / 2 + Math.sin(i) * (100 + i * 3), vx: 0, vy: 0 }));
   const idx = new Map(N.map((n, i) => [n.id, i]));
@@ -423,14 +511,14 @@ VIEWS.graph = async (params) => {
   const deg = N.map(() => 0); L.forEach(l => { deg[l.s]++; deg[l.t]++; });
   const r = i => N[i].type === 'project' ? 11 + Math.min(deg[i], 10) : 6 + Math.min(deg[i], 4);
   svg.innerHTML = `<g id="gz">${L.map((l, k) => `<line data-k="${k}" x1="${N[l.s].x}" y1="${N[l.s].y}" x2="${N[l.t].x}" y2="${N[l.t].y}" ${l.kind !== 'belongs_to' ? 'stroke-dasharray="4 3"' : ''}/>`).join('')}
-    ${N.map((n, i) => `<g data-i="${i}"><circle cx="${n.x}" cy="${n.y}" r="${r(i)}" fill="${COLORS[n.type]}"/><text x="${n.x + r(i) + 4}" y="${n.y + 4}">${esc(n.label.length > 34 ? n.label.slice(0, 33) + '…' : n.label)}</text></g>`).join('')}</g>`;
+    ${N.map((n, i) => `<g data-i="${i}" class="${N.length > 24 && n.type !== 'project' ? 'lbl-off' : ''}"><title>${esc(TYPE_LABEL[n.type])}: ${esc(n.label)}</title><circle cx="${n.x}" cy="${n.y}" r="${r(i)}" fill="${COLORS[n.type]}"/><text x="${n.x + r(i) + 4}" y="${n.y + 4}">${esc(n.label.length > 34 ? n.label.slice(0, 33) + '…' : n.label)}</text></g>`).join('')}</g>`;
   let tx = 0, ty = 0, k = 1; const gz = $('#gz'); const apply = () => gz.setAttribute('transform', `translate(${tx},${ty}) scale(${k})`);
   svg.addEventListener('wheel', e => { e.preventDefault(); const f = e.deltaY < 0 ? 1.1 : 0.9; const rect = svg.getBoundingClientRect(); const mx = e.clientX - rect.left, my = e.clientY - rect.top; tx = mx - (mx - tx) * f; ty = my - (my - ty) * f; k *= f; apply(); }, { passive: false });
   let drag = null; svg.addEventListener('pointerdown', e => { if (e.target.closest('[data-i]')) return; drag = { x: e.clientX - tx, y: e.clientY - ty }; svg.setPointerCapture(e.pointerId); });
   svg.addEventListener('pointermove', e => { if (drag) { tx = e.clientX - drag.x; ty = e.clientY - drag.y; apply(); } });
   svg.addEventListener('pointerup', () => { drag = null; });
   const highlight = i => { const nb = new Set([i]); L.forEach(l => { if (l.s === i) nb.add(l.t); if (l.t === i) nb.add(l.s); });
-    $$('g[data-i]', svg).forEach(el => el.classList.toggle('dim', !nb.has(+el.dataset.i))); $$('line', svg).forEach(el => { const l = L[+el.dataset.k]; el.classList.toggle('hl', l.s === i || l.t === i); }); };
+    $$('g[data-i]', svg).forEach(el => { el.classList.toggle('dim', !nb.has(+el.dataset.i)); el.classList.toggle('lbl-off', !nb.has(+el.dataset.i) && N.length > 24 && N[+el.dataset.i].type !== 'project'); }); $$('line', svg).forEach(el => { const l = L[+el.dataset.k]; el.classList.toggle('hl', l.s === i || l.t === i); }); };
   svg.addEventListener('click', e => { const gEl = e.target.closest('[data-i]'); if (!gEl) { $$('.dim', svg).forEach(x => x.classList.remove('dim')); $$('line.hl', svg).forEach(x => x.classList.remove('hl')); return; }
     const n = N[+gEl.dataset.i]; highlight(+gEl.dataset.i); openRecord(n.type === 'idea' ? 'note' : n.type, n.id); });
   if (focus && idx.has(focus)) highlight(idx.get(focus));
@@ -439,7 +527,7 @@ VIEWS.graph = async (params) => {
 VIEWS.activity = async () => {
   setCrumbs('Activity log', 'append-only'); setActions('');
   const ev = await api('GET', '/activity?limit=150');
-  view.innerHTML = `<div class="view-narrow"><div class="card"><div class="card-b" style="overflow-x:auto"><table class="tbl"><tr><th>When</th><th>Entity</th><th>Action</th><th>Actor</th><th>Details</th></tr>
+  view.innerHTML = `<div class="view-narrow"><div class="card"><div class="card-b" style="overflow-x:auto" tabindex="0" aria-label="Activity table"><table class="tbl"><tr><th>When</th><th>Entity</th><th>Action</th><th>Actor</th><th>Details</th></tr>
     ${ev.map(e => `<tr><td class="muted" style="white-space:nowrap">${esc(ago(e.occurred_at))}</td><td>${e.entity_id && TYPE_ICON[e.entity_type] ? `<a href="#" data-open="${e.entity_type}:${e.entity_id}">${esc(e.entity_type)}</a>` : esc(e.entity_type)}</td><td>${esc(e.action)}</td><td class="muted">${esc(e.actor)}</td><td class="spec" style="max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(JSON.stringify(e.payload).slice(0, 160))}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No activity yet</td></tr>'}</table></div></div></div>`;
 };
 
@@ -451,6 +539,8 @@ async function route() {
   const name = p.split('/')[0];
   $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.route === name));
   $('#sidebar').classList.remove('open');
+  if (route.last !== undefined && route.last !== name) closeDrawer();
+  route.last = name; kbIndex = -1;
   const fn = VIEWS[name];
   if (!fn) { view.innerHTML = `<div class="card">${empty('Page not found', 'That view does not exist.')}</div>`; return; }
   if (!view.dataset.loaded || view.dataset.route !== name) loading();
@@ -466,28 +556,35 @@ const ACTIONS = {
   'new-task': () => openCreate('task'), 'new-project': () => openCreate('project'), 'new-note': () => openCreate('note'), 'new-decision': () => openCreate('decision'),
   'run-radar': safe(async () => { const r = await api('POST', '/recommendations/run'); toast(`Radar: ${r.active} active · ${r.created} new · ${r.resolved} resolved`); refreshBadges(); route(); }),
   'gen-brief': safe(async () => { const btn = $('[data-action=gen-brief]'); if (btn) btn.disabled = true; try { await api('POST', '/briefing'); toast('Briefing generated'); if (location.hash !== '#/briefing') location.hash = '#/briefing'; else route(); } finally { if (btn) btn.disabled = false; } }),
-  help: () => modal(`<div class="modal-h">Keyboard shortcuts <button class="ghost" data-close>✕</button></div><div class="modal-b"><table class="tbl">${[['⌘K / Ctrl+K', 'Command palette & search'], ['C', 'Quick capture'], ['/', 'Search'], ['G then H/I/T/P/N/D/B/R/G', 'Go to Home/Inbox/Tasks/Projects/Notes/Decisions/Briefing/Radar/Graph'], ['N', 'New item on current page'], ['⇧T', 'Toggle theme'], ['Esc', 'Close panel / dialog'], ['⌘Enter', 'Save in forms']].map(([k, v]) => `<tr><td><kbd>${esc(k)}</kbd></td><td>${esc(v)}</td></tr>`).join('')}</table></div>`, { onMount: m => $('[data-close]', m).addEventListener('click', closeModal) }),
+  help: () => modal(`<div class="modal-h">Keyboard shortcuts <button class="ghost" data-close>✕</button></div><div class="modal-b"><table class="tbl">${[['⌘K / Ctrl+K', 'Command palette & search'], ['C', 'Quick capture'], ['/', 'Search'], ['G then H/I/T/P/N/D/B/R/G', 'Go to Home/Inbox/Tasks/Projects/Notes/Decisions/Briefing/Radar/Graph'], ['N', 'New item on current page'], ['J / K', 'Move through a list'], ['Enter / O', 'Open selected'], ['X', 'Complete / reopen selected task'], ['⇧T', 'Toggle theme'], ['Esc', 'Close panel / dialog'], ['⌘Enter', 'Save in forms']].map(([k, v]) => `<tr><td><kbd>${esc(k)}</kbd></td><td>${esc(v)}</td></tr>`).join('')}</table></div>`, { onMount: m => $('[data-close]', m).addEventListener('click', closeModal) }),
 };
 document.addEventListener('click', e => {
   const act = e.target.closest('[data-action]'); if (act && ACTIONS[act.dataset.action]) { e.preventDefault(); return ACTIONS[act.dataset.action](); }
   if (e.target.closest('#drawer')) return;
   const tog = e.target.closest('[data-toggle]');
-  if (tog) { e.stopPropagation(); return safe(async () => { await api('PATCH', `/tasks/${tog.dataset.toggle}`, { status: tog.dataset.status === 'done' ? 'todo' : 'done' }); toast(tog.dataset.status === 'done' ? 'Reopened' : 'Done ✓'); route(); })(); }
+  if (tog) { e.stopPropagation(); return completeTask(tog.dataset.toggle, tog.dataset.status); }
   const conv = e.target.closest('[data-convert]');
   if (conv) { e.stopPropagation(); const [id, t] = conv.dataset.convert.split(':'); return safe(async () => { const r = await api('POST', `/inbox/${id}/convert`, { target: t }); toast(`Converted to ${t}`); refreshBadges(); await route(); openRecord(t, r.record.id); })(); }
   const acc = e.target.closest('[data-accept]'); if (acc) return safe(async () => { const r = await api('POST', `/extractions/${acc.dataset.accept}/accept`, {}); toast('Task created from proposal'); refreshBadges(); await route(); openRecord('task', r.task.id); })();
-  const rej = e.target.closest('[data-reject]'); if (rej) return safe(async () => { const reason = prompt('Why is this wrong? (optional — feeds the eval)') ?? null; if (reason === null) return; await api('POST', `/extractions/${rej.dataset.reject}/reject`, { reason: reason || undefined }); toast('Rejected'); refreshBadges(); route(); })();
+  const rej = e.target.closest('[data-reject]'); if (rej) return safe(async () => { await api('POST', `/extractions/${rej.dataset.reject}/reject`, {}); toast('Rejected — logged as eval feedback'); refreshBadges(); route(); })();
   const fb = e.target.closest('[data-fb]');
-  if (fb) { const id = fb.closest('[data-rec]').dataset.rec, status = fb.dataset.fb; return safe(async () => {
-    let reason; if (status === 'dismissed') { reason = prompt('Why dismiss? (helps tune the rule)'); if (reason === null) return; }
-    const until = status === 'snoozed' ? new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10) : undefined;
-    await api('POST', `/recommendations/${id}/feedback`, { status, reason: reason || undefined, snoozed_until: until }); toast(`Marked ${status}`); refreshBadges(); route(); })(); }
+  if (fb) { const card = fb.closest('[data-rec]'), id = card.dataset.rec, status = fb.dataset.fb;
+    if (status === 'dismissed') { const c = $('[data-reasons]', card); c.hidden = !c.hidden; return; }
+    return sendFeedback(id, status); }
+  const rs = e.target.closest('[data-reason]'); if (rs) { const card = rs.closest('[data-rec]'); return sendFeedback(card.dataset.rec, 'dismissed', rs.dataset.reason); }
+  const nt = e.target.closest('[data-newtask]'); if (nt) return openCreate('task', { title: nt.dataset.newtask });
   const tab = e.target.closest('[data-tab],[data-tf],[data-nk],[data-rs]');
   if (tab) { const base = location.hash.split('?')[0]; const [k, v] = Object.entries({ tab: tab.dataset.tab, f: tab.dataset.tf, k: tab.dataset.nk, s: tab.dataset.rs }).find(([, x]) => x !== undefined); location.hash = `${base}?${k}=${encodeURIComponent(v)}`; return; }
   const op = e.target.closest('[data-open]'); if (op) { e.preventDefault(); const [t, i] = op.dataset.open.split(':'); return openRecord(t, i); }
   const hr = e.target.closest('[data-href]'); if (hr) location.hash = hr.dataset.href;
 });
-let gPending = 0;
+const sendFeedback = safe(async (id, status, reason) => {
+  const until = status === 'snoozed' ? new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10) : undefined;
+  await api('POST', `/recommendations/${id}/feedback`, { status, reason: reason || undefined, snoozed_until: until });
+  toast(`Marked ${status}`, false, status === 'open' ? null : { label: 'Undo', run: safe(async () => { await api('POST', `/recommendations/${id}/feedback`, { status: 'open' }); refreshBadges(); route(); }) });
+  refreshBadges(); route();
+});
+let gPending = 0, kbIndex = -1;
 document.addEventListener('keydown', e => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); return modalOpen() ? closeModal() : openPalette(); }
@@ -498,6 +595,14 @@ document.addEventListener('keydown', e => {
     if (m !== undefined) { location.hash = '#/' + m; e.preventDefault(); } return;
   }
   if (e.key === 'g') { gPending = Date.now(); return; }
+  if (e.key === 'j' || e.key === 'k') {
+    const items = $$('.view .item[data-open]'); if (!items.length) return;
+    $$('.item.kb').forEach(x => x.classList.remove('kb'));
+    kbIndex = Math.max(0, Math.min(items.length - 1, kbIndex + (e.key === 'k' ? -1 : 1)));
+    items[kbIndex].classList.add('kb'); items[kbIndex].scrollIntoView({ block: 'nearest' }); e.preventDefault(); return;
+  }
+  if ((e.key === 'Enter' || e.key === 'o') && kbIndex >= 0) { const it = $$('.view .item[data-open]')[kbIndex]; if (it) { const [t, i] = it.dataset.open.split(':'); openRecord(t, i); } return; }
+  if (e.key === 'x' && kbIndex >= 0) { const tg = $$('.view .item[data-open]')[kbIndex]?.querySelector('[data-toggle]'); if (tg) completeTask(tg.dataset.toggle, tg.dataset.status); return; }
   if (e.key === 'c') { e.preventDefault(); openCapture(); }
   else if (e.key === '/') { e.preventDefault(); openPalette(); }
   else if (e.key === '?') ACTIONS.help();

@@ -1,5 +1,6 @@
 // Domain operations. Every mutation runs in a transaction and appends an activity_event.
 const { pool, tx, logEvent, touchProject } = require('./db');
+const chrono = require('chrono-node');
 const { runRules, extractFromText, extractUnresolved } = require('./intel/rules');
 
 const TABLES = { project: 'project', task: 'task', note: 'note', decision: 'decision', inbox_item: 'inbox_item', source_record: 'source_record' };
@@ -143,11 +144,17 @@ async function convertInbox(id, target, fields = {}) {
     if (!item) throw new NotFound();
     if (item.status === 'processed') { const e = new Error('Inbox item already converted'); e.status = 409; throw e; }
     const firstLine = item.content.split('\n')[0].slice(0, 200);
-    let row;
+    let row, parsed = null;
     if (target === 'task') {
+      // A date the user wrote ("by Friday") becomes the due date; the matched phrase is returned so the UI can show where it came from.
+      let due = fields.due_date || null;
+      if (due === null && fields.due_date === undefined) {
+        const r = chrono.parse(item.content, new Date(), { forwardDate: true })[0];
+        if (r) { due = r.start.date().toISOString().slice(0, 10); parsed = { due_date: due, from_text: r.text }; }
+      }
       row = (await c.query(`INSERT INTO task (title, description, priority, due_date, project_id, origin_inbox_id, origin_source_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-        [fields.title || firstLine, fields.description ?? item.content, fields.priority || 3, fields.due_date || null, fields.project_id || null, id, item.source_record_id])).rows[0];
+        [fields.title || firstLine, fields.description ?? (item.content === (fields.title || firstLine) ? '' : item.content), fields.priority || 3, due, fields.project_id || null, id, item.source_record_id])).rows[0];
     } else if (target === 'note') {
       row = (await c.query(`INSERT INTO note (title, body, kind, project_id, origin_inbox_id) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
         [fields.title || firstLine, item.content, fields.kind || 'idea', fields.project_id || null, id])).rows[0];
@@ -163,7 +170,7 @@ async function convertInbox(id, target, fields = {}) {
     await logEvent(c, target, row.id, 'created', { from_inbox: id });
     await touchProject(c, row.project_id);
     delete row.tsv;
-    return { target, record: row };
+    return { target, record: row, parsed };
   });
 }
 

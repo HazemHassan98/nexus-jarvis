@@ -2,11 +2,15 @@
 
 | Command | What it proves | Depends on |
 |---|---|---|
-| `npm test` | 9 rule unit tests (including 2 property tests with fast-check: every extraction span equals its quoted text, and rules never throw on arbitrary input), plus 8 API integration tests against real Postgres | `TEST_DATABASE_URL` (wiped) |
-| `npm run test:e2e` | Chromium drives the full definition of done through the UI: open → project → capture (`C`) → convert to task → note → link to project → decision → palette search → briefing → recommendation whose evidence opens the right task → graph → theme | Playwright + Chromium, `TEST_DATABASE_URL` |
+| `npm test` | 13 intelligence-scenario tests (see NEXUS_INTELLIGENCE_VALIDATION.md), 9 rule unit tests (including 2 property tests with fast-check: every extraction span equals its quoted text, and rules never throw on arbitrary input), plus 8 API integration tests against real Postgres | `TEST_DATABASE_URL` (wiped) |
+| `npm run test:e2e` | `ux.test.js`: daily-use flows with interaction counts, undo, autosave, validation, keyboard, mobile (UX_REVIEW.md). `dod.test.js`: Chromium drives the full definition of done through the UI: open → project → capture (`C`) → convert to task → note → link to project → decision → palette search → briefing → recommendation whose evidence opens the right task → graph → theme | Playwright + Chromium, `TEST_DATABASE_URL` |
 | `npm run eval` | Precision and recall of each rule against hand labels. Exits non-zero if any rule's precision is below `EVAL_MIN_PRECISION` (0.85) | `data/private/corpus.jsonl`, `eval/private/golden.jsonl` (private, not committed) |
 | `npm run backtest` | Replays the corpus day by day and records when each radar rule would first have fired | the same private corpus; uses `BACKTEST_DATABASE_URL` or nexus_test (wiped) |
 | `npm run db:migrate && npm run db:rollback && npm run db:migrate` | Migrations apply and roll back cleanly | Postgres |
+
+## Safety
+
+Tests and the UX seed server TRUNCATE their database. `test/helpers.js` refuses to run unless the connected database name ends in `_test`. That guard was added after a test run started without `DATABASE_URL` and wiped the dev database's re-importable records (restored with `npm run import`). The e2e tests now clean up after themselves.
 
 ## Integration tests cover
 
@@ -21,7 +25,7 @@
 
 ## Results at time of writing (2026-11-04)
 
-- `npm test`: 17/17 pass. `npm run test:e2e`: 1/1 pass. Migrations: up → down → up OK.
+- `npm test`: 30/30 pass. `npm run test:e2e`: 2/2 pass. Migrations: up → down → up OK.
 - `npm run eval`: see `eval/report.md`. Sender classification is 72/72, and every rule type scores P = R = 1.00.
 - `npm run backtest`: see `eval/backtest.md`. 6 findings over 24 dated records.
 

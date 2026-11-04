@@ -28,7 +28,8 @@ npm run import -- path/to/corpus.jsonl   # idempotent; runs rules + radar
 
 | Shortcut | Action |
 |---|---|
-| `C` | Quick capture (`⌘Enter` saves, `⇧⌘Enter` saves as a task) |
+| `C` | Quick capture: `Enter` saves, `⌘Enter` saves as a task. Syntax: `task:`/`note:`/`decision:`/`project:`, `@Project`, `!1`–`!4`, "by Friday" |
+| `J` / `K`, `Enter`, `X` | Move through lists, open, complete the selected task |
 | `⌘K` / `/` | Command palette and global search |
 | `G` then `H I T P N D B R G` | Go to Home / Inbox / Tasks / Projects / Notes / Decisions / Briefing / Radar / Graph |
 | `N` | New item on the current page |
@@ -48,7 +49,8 @@ npm run import -- path/to/corpus.jsonl   # idempotent; runs rules + radar
 
 ```bash
 npm test             # unit + property + API integration tests (wipes TEST_DATABASE_URL)
-npm run test:e2e     # Chromium drives the 10-step definition of done through the UI
+npm run test:e2e     # Chromium: the 10-step definition of done + daily-use UX flows
+npm run validate:intel  # intelligence scenario → eval/intelligence-transcript.md
 npm run eval         # rule precision/recall vs. hand labels → eval/report.md
 npm run backtest     # replay the corpus day by day → eval/backtest.md
 ```
@@ -57,4 +59,4 @@ See `TESTING.md` for details and for what these numbers do and do not show.
 
 ## Docs
 
-`FINDINGS.md` (what the real data looks like) · `ARCHITECTURE.md` · `DATA_MODEL.md` · `TESTING.md` · `ROADMAP.md`
+`FINDINGS.md` (what the real data looks like) · `NEXUS_INTELLIGENCE_VALIDATION.md` · `UX_REVIEW.md` · `ARCHITECTURE.md` · `DATA_MODEL.md` · `TESTING.md` · `ROADMAP.md`

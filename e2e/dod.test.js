@@ -29,7 +29,7 @@ test('definition of done through the UI', async () => {
     await page.locator('#drawer [data-act=close]').click();
     await page.keyboard.press('c');
     await page.locator('.capture textarea').fill('Idea: auto-create a running note per recurring meeting series');
-    await page.getByRole('button', { name: 'Save to Inbox' }).click();
+    await page.locator('.capture').getByRole('button', { name: 'Save', exact: true }).click();
     await page.getByText('Captured to Inbox').waitFor();
 
     // 4. Convert it into a task
@@ -105,6 +105,6 @@ test('definition of done through the UI', async () => {
 
     assert.deepEqual(errors, [], 'no uncaught page errors');
   } finally {
-    await browser.close(); await app.close(); await pool.end();
+    await browser.close(); await app.close(); await reset(); await pool.end();
   }
 });
