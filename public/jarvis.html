@@ -90,6 +90,10 @@
 <aside id="settings" class="sheet wide" hidden aria-label="Settings">
   <div class="sheet-h"><h2>Assistant settings</h2><button class="hud-btn" data-close>✕</button></div>
   <form id="settings-form" class="sheet-b">
+    <fieldset><legend>Status (set up automatically)</legend>
+      <div id="diag" class="diag help">Checking…</div>
+      <div class="row"><button type="button" class="hud-btn" id="btn-selftest">↻ Run self-test</button><button type="button" class="hud-btn" id="btn-autoselect">⌕ Pick my model automatically</button></div>
+    </fieldset>
     <fieldset><legend>Local model</legend>
       <p class="help">NEXUS talks to the model runtime already on your PC. Nothing is downloaded. Endpoints must be local (localhost / LAN).</p>
       <button type="button" class="hud-btn" id="detect">⌕ Detect local runtimes</button>
@@ -99,7 +103,9 @@
       <label>API key <small>(only if your local server requires one)</small><input name="apiKey" type="password" autocomplete="off"></label>
       <div class="row"><button type="button" class="hud-btn" id="load-models">↻ Load installed models</button><span id="models-msg" class="help"></span></div>
       <label>Model<select name="model" id="model-select"><option value="">— load models first —</option></select></label>
-      <label>Tool calling<select name="tool_mode"><option value="auto">Auto (native if the model supports it)</option><option value="native">Native</option><option value="prompt">Prompt protocol (for models without tool support)</option><option value="off">Off (answer from records only)</option></select></label>
+      <label>Tool calling<select name="tool_mode"><option value="auto">Auto (use what the self-test found works)</option><option value="native">Native</option><option value="prompt">Prompt protocol (for models without tool support)</option><option value="off">Off (answer from records only)</option></select></label>
+      <label>Context window (tokens) <small>(blank = automatic; set it to the size your model was loaded with in LM Studio / llama.cpp)</small><input name="context_tokens" type="text" inputmode="numeric" placeholder="automatic"></label>
+      <label>Reasoning <small>(for models that can "think" first, e.g. Qwen3, DeepSeek-R1)</small><select name="reasoning"><option value="auto">On — better answers, slower</option><option value="off">Off — faster replies</option></select></label>
     </fieldset>
     <fieldset><legend>Personality</legend>
       <label>Name<input name="persona_name" type="text" maxlength="40"></label>
@@ -107,7 +113,7 @@
       <label>Custom personality<textarea name="persona_custom" maxlength="1500" rows="3" placeholder="Describe how the assistant should talk. The safety rules always apply."></textarea></label>
     </fieldset>
     <fieldset><legend>Voice</legend>
-      <label>Speech-to-text<select name="stt_kind"><option value="none">Off (type only)</option><option value="sidecar">Local sidecar (faster-whisper)</option></select></label>
+      <label>Speech-to-text<select name="stt_kind"><option value="windows">Windows speech recognition (built in, offline, basic accuracy)</option><option value="sidecar">Local sidecar (faster-whisper, best accuracy)</option><option value="none">Off (type only)</option></select></label>
       <label>Voice output<select name="tts_kind"><option value="none">Off</option><option value="browser">Windows voices (offline, built into the browser)</option><option value="sidecar">Local sidecar (Kokoro / Piper)</option></select></label>
       <label>Voice sidecar URL<input name="voice_url" type="text" placeholder="http://127.0.0.1:8765"></label>
       <label>Voice name <small>(sidecar voice id, or a Windows voice name)</small><input name="tts_voice" type="text" list="voice-list"><datalist id="voice-list"></datalist></label>

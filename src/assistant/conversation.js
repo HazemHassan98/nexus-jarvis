@@ -8,7 +8,16 @@ const { retrieve, contextBlock, mergeRecords } = require('./memory');
 const { systemPrompt, promptToolsText } = require('./persona');
 const { toolDefinitions, requestTool, resolveConfirmation, clip } = require('./tools');
 
+const { contextBudget, fitPrompt, thinkFilter, isContextError } = require('./context');
 const MAX_TOOL_ROUNDS = 4;
+const capsCache = new Map();
+/** Model capabilities (tools, thinking, context length), cached 10 min so we don't query the runtime every turn. */
+async function cachedCaps(provider, model) {
+  const k = `${provider.kind}|${provider.baseUrl}|${model}`, hit = capsCache.get(k);
+  if (hit && Date.now() - hit.t < 600000) return hit.v;
+  const v = await provider.capabilities(model).catch(() => ({ tools: null, streaming: true }));
+  capsCache.set(k, { t: Date.now(), v }); return v;
+}
 const HISTORY_MESSAGES = 24;
 const active = new Map(); // conversation_id → AbortController
 
@@ -62,6 +71,7 @@ async function insertMessage(c, m) {
 async function runTurn({ conversation_id, text, source = 'text', emit = () => {}, resume = null }) {
   if (active.has(conversation_id)) { active.get(conversation_id).abort(new Error('superseded')); }
   const ctrl = new AbortController(); active.set(conversation_id, ctrl);
+  const ctxInfo = { budget: null };
   const state = s => emit({ type: 'state', state: s, conversation_id });
   try {
     let citations;
@@ -83,37 +93,62 @@ async function runTurn({ conversation_id, text, source = 'text', emit = () => {}
     let provider, model, cfg;
     try { ({ provider, model, cfg } = await activeProvider()); }
     catch (e) { return fail(e); }
-    const caps = cfg.tool_mode === 'auto' ? await provider.capabilities(model).catch(() => ({ tools: null })) : null;
-    const toolMode = cfg.tool_mode === 'auto' ? (caps.tools === false ? 'prompt' : 'native') : cfg.tool_mode;
+    const caps = await cachedCaps(provider, model);
+    const calibrated = cfg.calibration?.model === model ? cfg.calibration.tool_mode : null;
+    const toolMode = cfg.tool_mode === 'auto' ? (calibrated || (caps.tools === false ? 'prompt' : 'native')) : cfg.tool_mode;
     const defs = toolMode === 'off' ? [] : toolDefinitions({ desktop: cfg.desktop_tools });
+    const budget = contextBudget(provider.kind, caps, cfg.context_tokens);   // constant per model → no Ollama reloads
+    ctxInfo.budget = budget;
+    const chatOptions = { num_ctx: provider.kind === 'ollama' ? budget : undefined, think: caps.thinking ? cfg.reasoning !== 'off' : undefined };
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const history = toHistory(await getMessages(conversation_id));
-      const messages = [{ role: 'system', content: systemPrompt({ persona: cfg.persona, toolMode, toolsText: toolMode === 'prompt' ? promptToolsText(defs) : '', context: contextBlock(citations) }) }, ...history];
+      const fit = fitPrompt({
+        build: recs => systemPrompt({ persona: cfg.persona, toolMode, toolsText: toolMode === 'prompt' ? promptToolsText(defs) : '', context: contextBlock(recs) }),
+        records: citations, history: toHistory(await getMessages(conversation_id)), tools: toolMode === 'native' ? defs : null, budget,
+      });
+      citations = fit.records;   // what the model actually saw this turn
+      if (!fit.fits) emit({ type: 'context_warning', conversation_id, budget, est_tokens: fit.est_tokens });
+      const messages = [{ role: 'system', content: fit.system }, ...fit.history];
       state('thinking');
-      const t0 = Date.now(); let ttft = null, content = '', visible = '', calls = [], chunks = 0, reason, usage;
+      const t0 = Date.now(); let ttft = null, content = '', visible = '', calls = [], chunks = 0, reason, usage, reasoningChars = 0, lastReasonEmit = 0;
+      const think = thinkFilter();
+      const onReasoning = t => { if (!t) return; const first = reasoningChars === 0; reasoningChars += t.length; if (first || reasoningChars - lastReasonEmit >= 100) { lastReasonEmit = reasoningChars; emit({ type: 'reasoning', chars: reasoningChars, conversation_id }); } };
+      const pushVisible = t => {
+        if (!t) return;
+        if (!content) t = t.replace(/^\s+/, ''); if (!t) return;
+        if (ttft === null) { ttft = Date.now() - t0; state('responding'); }
+        content += t; chunks++;
+        // In prompt mode, hide the ```tool block from the user as it streams.
+        const shown = toolMode === 'prompt' ? content.split('```tool')[0] : content;
+        if (shown.length > visible.length) { emit({ type: 'token', text: shown.slice(visible.length), conversation_id }); visible = shown; }
+      };
       try {
-        for await (const ev of provider.chat({ model, messages, tools: toolMode === 'native' ? defs : undefined, signal: ctrl.signal })) {
+        for await (const ev of provider.chat({ model, messages, tools: toolMode === 'native' ? defs : undefined, signal: ctrl.signal, options: chatOptions })) {
           if (ev.type === 'token') {
-            if (ttft === null) { ttft = Date.now() - t0; state('responding'); }
-            content += ev.text; chunks++;
-            // In prompt mode, hide the ```tool block from the user as it streams.
-            const shown = toolMode === 'prompt' ? content.split('```tool')[0] : content;
-            if (shown.length > visible.length) { emit({ type: 'token', text: shown.slice(visible.length), conversation_id }); visible = shown; }
-          } else if (ev.type === 'tool_call') calls.push(ev);
+            const r = think.push(ev.text);
+            if (r.reset) { onReasoning(content); content = ''; visible = ''; ttft = null; emit({ type: 'stream_reset', conversation_id }); state('thinking'); }
+            onReasoning(r.thinking); pushVisible(r.visible);
+          } else if (ev.type === 'thinking') onReasoning(ev.text);   // reasoning never reaches the answer, the history or the voice
+          else if (ev.type === 'tool_call') calls.push(ev);
           else if (ev.type === 'done') { reason = ev.reason; usage = ev.usage; }
         }
+        const rest = think.flush(); onReasoning(rest.thinking); pushVisible(rest.visible);
       } catch (e) {
         const interrupted = ctrl.signal.aborted;
-        const msg = await insertMessage(pool, { conversation_id, role: 'assistant', content: visible, citations, status: interrupted ? 'interrupted' : 'error', model, metrics: { ttft_ms: ttft, duration_ms: Date.now() - t0, chunks, error: interrupted ? undefined : e.message } });
+        const msg = await insertMessage(pool, { conversation_id, role: 'assistant', content: visible, citations, status: interrupted ? 'interrupted' : 'error', model, metrics: { ttft_ms: ttft, duration_ms: Date.now() - t0, chunks, reasoning_chars: reasoningChars, error: interrupted ? undefined : e.message } });
         emit({ type: 'message', message: msg });
         if (interrupted) { state('idle'); emit({ type: 'interrupted', conversation_id }); return { status: 'interrupted', message: msg }; }
         return fail(e, true);
       }
       if (toolMode === 'prompt') { const pc = parsePromptToolCall(content); if (pc) calls.push(pc); content = visible.trim(); }
+      const reasoningOnly = !content && !calls.length && reasoningChars > 0;
+      if (reasoningOnly) content = '_(The model spent its whole reply reasoning and produced no answer. Try again, or turn Reasoning off in Settings for faster replies.)_';
 
       const cited = [...new Set([...content.matchAll(/\[(\d+)\]/g)].map(m => Number(m[1])))];
-      const metrics = { ttft_ms: ttft, duration_ms: Date.now() - t0, chunks, finish: reason, usage, tool_mode: toolMode, cited, invalid_citations: cited.filter(n => !citations.some(c => c.n === n)) };
+      const truncated = provider.kind === 'ollama' && usage?.prompt_tokens >= budget - 8;   // hit the window: the runtime cut something
+      const metrics = { ttft_ms: ttft, duration_ms: Date.now() - t0, chunks, finish: reason, usage, tool_mode: toolMode, cited, invalid_citations: cited.filter(n => !citations.some(c => c.n === n)),
+        reasoning_chars: reasoningChars || undefined, reasoning_only: reasoningOnly || undefined,
+        context: { budget, est_tokens: fit.est_tokens, history_dropped: fit.history_dropped || undefined, shrunk: fit.steps.length ? fit.steps : undefined }, context_truncated: truncated || !fit.fits || undefined };
       const toolCalls = calls.map(c => ({ id: c.id, name: c.name, arguments: c.arguments }));
       const asst = await insertMessage(pool, { conversation_id, role: 'assistant', content, citations, tool_calls: toolCalls, status: 'complete', model, metrics });
 
@@ -162,7 +197,10 @@ async function runTurn({ conversation_id, text, source = 'text', emit = () => {}
 
   async function fail(e, alreadySaved = false) {
     const offline = ['ECONNREFUSED', 'UNREACHABLE', 'ENOTFOUND', 'STREAM_BROKEN', 'EHOSTUNREACH', 'ETIMEDOUT'].includes(e.code) || /Cannot reach|timed out/.test(e.message);
-    const hint = e.code === 'NO_MODEL' ? e.message : offline ? `The local model is not reachable (${e.message}). Check that your runtime is running, then retry — your message is saved.` : `Model error: ${e.message}`;
+    const hint = e.code === 'NO_MODEL' ? e.message
+      : offline ? `The local model is not reachable (${e.message}). Check that your runtime is running, then retry — your message is saved.`
+      : isContextError(e.message) ? `The conversation no longer fits the model's loaded context window (JARVIS assumed ${ctxInfo.budget || '?'} tokens). Load the model with a larger context (LM Studio: model settings → Context Length; llama-server: -c 8192) or set Settings → Context window to the size it was loaded with, then retry.`
+      : `Model error: ${e.message}`;
     if (!alreadySaved) { const msg = await insertMessage(pool, { conversation_id, role: 'assistant', content: '', status: 'error', metrics: { error: hint } }); emit({ type: 'message', message: msg }); }
     emit({ type: 'error', conversation_id, error: hint, offline, code: e.code });
     emit({ type: 'state', state: 'error', conversation_id });
@@ -174,10 +212,12 @@ function interrupt(conversation_id) { const c = active.get(conversation_id); if 
 
 /** The user confirmed or declined a pending tool call → record result → let the model report back. */
 async function confirm({ conversation_id, call_id, approve, emit = () => {} }) {
+  // Ownership is checked BEFORE anything executes (previously this check ran after the tool had already run).
+  const callRow = (await pool.query('SELECT name, args, conversation_id FROM tool_call WHERE id=$1', [call_id])).rows[0];
+  if (!callRow) throw Object.assign(new Error('No such tool call'), { status: 404 });
+  if (callRow.conversation_id && callRow.conversation_id !== conversation_id) throw Object.assign(new Error('Confirmation does not belong to this conversation'), { status: 403 });
   const cfg = await require('./config').getConfig();
   const out = await resolveConfirmation(call_id, approve, { desktop: cfg.desktop_tools });
-  const callRow = (await pool.query('SELECT name, args, conversation_id FROM tool_call WHERE id=$1', [call_id])).rows[0];
-  if (callRow.conversation_id && callRow.conversation_id !== conversation_id) throw Object.assign(new Error('Confirmation does not belong to this conversation'), { status: 403 });
   emit({ type: 'tool_result', conversation_id, call: { id: call_id, name: callRow.name, arguments: callRow.args, status: out.status, error: out.error, result: out.result } });
   if (out.result?.client_action) emit({ type: 'client_action', conversation_id, action: out.result.client_action });
   const prev = (await pool.query(`SELECT citations FROM message WHERE conversation_id=$1 AND role='assistant' ORDER BY created_at DESC LIMIT 1`, [conversation_id])).rows[0];

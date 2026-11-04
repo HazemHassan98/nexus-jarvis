@@ -94,3 +94,23 @@ Deliberately absent: shell, file system, clipboard, power, process control, brow
 3. **Streaming TTS.** Sentence-level is implemented now; chunked audio streaming from Kokoro would lower time to first audio.
 4. **Semantic retrieval.** Embeddings from the same local runtime (`/api/embed` in Ollama), stored in pgvector, used *in addition to* lexical search and evaluated with the existing intelligence tests.
 5. **OS notifications** via a small tray helper.
+
+## Zero-touch startup (`src/main.js`, `Start JARVIS.cmd`)
+
+| Stage | Module | Behaviour |
+|---|---|---|
+| Prerequisites | `Start JARVIS.cmd` | Installs Node.js LTS and the VC++ runtime with `winget` only if missing. `scripts/ensure-deps.js` runs `npm ci` on first start and whenever `package-lock.json` changes. |
+| Database | `src/embedded-db.js` | If `DATABASE_URL` isn't set, starts a **built-in PostgreSQL 18** (`embedded-postgres`, MIT; real Postgres binaries delivered by npm). Data lives in `%LOCALAPPDATA%\NEXUS\pgdata`. It listens on 127.0.0.1 only, on a private port (54329+), with a random password stored in `db.json` (mode 0600). An instance that's already running is reused, and it's stopped cleanly on exit. |
+| Migrations | `src/migrate.js` | Run on every start; idempotent. |
+| Runtime | `main.js ensureRuntime` | If nothing answers on 11434/1234/8080, starts `ollama serve` or `lms server start` when installed. Fixed argv, no shell. |
+| Model choice | `assistant/autoconfig.js chooseModel` | Order: loaded in memory > tool-capable > most recent. Ollama's native API wins over the same server's `/v1` duplicate. Embedding-only models are excluded. The reason is stored and shown. |
+| Calibration | `assistant/autoconfig.js calibrate` | Two native tool probes, then the prompt protocol if needed; a streaming check; a grounding probe (does it cite `[1]`?). Stores `tool_mode` per model; "auto" tool mode then uses it. Re-runs only when the model changes or on request. |
+| Retry | `assistant/index.js startScheduler` | Without a model or calibration, retries every 60 s, so a runtime started later is picked up without a restart. |
+| Voice | `assistant/winstt.js`, `scripts/windows/stt.ps1` | Windows default: the System.Speech offline recogniser on a 16 kHz mono WAV, which the browser converts from the recording. A loop-back self-test at startup synthesises a phrase with a Windows voice and recognises it. The faster-whisper sidecar is used instead whenever it has been set up. |
+
+## Context budgeting and reasoning models (`assistant/context.js`)
+
+- **Budget:** fixed per model, because changing `num_ctx` makes Ollama reload the model. It's the model's own context, capped at `NEXUS_LLM_MAX_CTX` (8192). LM Studio's or llama.cpp's loaded context is used when the server reports it, otherwise 4096. A value set in Settings always wins.
+- **Fitting:** each turn's prompt is shrunk to *budget − 1024* (room for the reply). First the oldest exchanges are dropped (whole exchanges, never the current one), then oversized tool results are shortened, then fewer records are included (never fewer than 3). **The rules and the current question are never cut.**
+- **Detection:** if Ollama reports `prompt_eval_count` ≥ budget, the reply is flagged "context window was full". Overflow errors from LM Studio and llama.cpp become an actionable message.
+- **Reasoning:** Ollama's `thinking` field, OpenAI-compatible `reasoning_content`, and inline `<think>…</think>` (even when split across chunks, or with only a closing tag) are kept out of the answer, the stored history, the next prompt, and the voice. The UI shows live "Reasoning… N characters". If the whole reply is reasoning, the user is told no answer was produced.

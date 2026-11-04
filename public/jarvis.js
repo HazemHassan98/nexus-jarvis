@@ -125,6 +125,7 @@ function pulse(v = .6) { core.target = Math.min(1, core.target + v); }
 })();
 
 // ------------------------------------------------------------------ Conversations + messages
+const warnedCtx = new Set();
 let convId = null, conversations = [], streamEl = null, streamText = '', streamCites = [], busy = false;
 const msgBox = $('#messages');
 function scrollDown() { msgBox.scrollTop = msgBox.scrollHeight; }
@@ -133,9 +134,10 @@ function msgHtml(m) {
   if (m.role === 'tool') return ''; // rendered via the assistant's tool_calls
   const err = m.status === 'error';
   const cites = (m.citations || []).filter(c => (m.metrics?.cited || []).includes(c.n));
-  return `<div class="msg assistant ${err ? 'err' : ''}" data-id="${m.id}"><div class="who">${esc(assistantName)}${m.status === 'interrupted' ? ' <small>interrupted</small>' : ''}${m.metrics?.ttft_ms != null ? ` <small>${m.metrics.ttft_ms} ms to first token</small>` : ''}</div>
+  return `<div class="msg assistant ${err ? 'err' : ''}" data-id="${m.id}"><div class="who">${esc(assistantName)}${m.status === 'interrupted' ? ' <small>interrupted</small>' : ''}${m.metrics?.ttft_ms != null ? ` <small>${m.metrics.ttft_ms} ms to first token</small>` : ''}${m.metrics?.reasoning_chars ? ` <small>· reasoned first</small>` : ''}</div>
     <div class="md">${err ? esc(m.metrics?.error || 'Something went wrong.') : md(m.content, m.citations)}</div>
     ${m.metrics?.unverified_action_claim ? '<div class="flag">⚠ No change was actually executed in this turn — the claim above is not backed by a tool result.</div>' : ''}
+    ${m.metrics?.context_truncated ? '<div class="flag">⚠ The model\'s context window was full, so some older context was left out. A larger context window (Settings) avoids this.</div>' : ''}
     ${(m.metrics?.invalid_citations || []).length ? `<div class="flag">⚠ Cites [${m.metrics.invalid_citations.join('], [')}] which were not among the retrieved records.</div>` : ''}
     ${cites.length ? `<div class="sources">${cites.map(c => `<a href="${NEXUS_LINK(c)}" target="_blank" title="Open in NEXUS">[${c.n}] ${esc(c.label)}</a>`).join('')}</div>` : ''}</div>`;
 }
@@ -196,6 +198,7 @@ function send(obj) { if (ws?.readyState === 1) { ws.send(JSON.stringify(obj)); r
 
 function onEvent(e) {
   if (e.type === 'llm_status' || e.type === 'hello') return renderLlm(e.status || e.llm);
+  if (e.type === 'autoconfig') { loadSettings().catch(() => {}); refreshHud(); if (!$('#settings').hidden) renderDiagnostics(); if (e.status?.ok && e.status.provider) toast(`Connected to ${e.status.provider.model}`); return; }
   if (e.type === 'notification') { notifCount++; $('#notif-count').textContent = notifCount; toast(`🔔 ${e.notification.title}`); if (ttsOn) speakNow(e.notification.title); return; }
   if (e.conversation_id && e.conversation_id !== convId) return;
   switch (e.type) {
@@ -225,6 +228,9 @@ function onEvent(e) {
     case 'confirm_required': msgBox.insertAdjacentHTML('beforeend', confirmHtml(e.call)); scrollDown(); ttsFlush(); speakNow(`I need your confirmation to run ${e.call.name.replace(/_/g, ' ')}.`); refreshHud(); break;
     case 'client_action': if (e.action.type === 'open_url' && /^https?:\/\//i.test(e.action.url)) window.open(e.action.url, '_blank', 'noopener'); break;
     case 'done': ttsFlush(); loadConversations(convId).catch(() => {}); refreshHud(); break;
+    case 'reasoning': if (core.state === 'thinking') $('#core-sub').textContent = `Reasoning… ${e.chars > 999 ? (e.chars / 1000).toFixed(1) + 'k' : e.chars} characters`; pulse(.15); break;
+    case 'stream_reset': if (streamEl) streamEl.querySelector('.md').innerHTML = ''; streamText = ''; $('#caption').textContent = ''; ttsStop(); break;
+    case 'context_warning': if (!warnedCtx.has(convId)) { warnedCtx.add(convId); toast('Long conversation: older messages are being left out so the newest fit the model\'s context window.'); } break;
     case 'interrupted': ttsStop(); if (streamEl) { streamEl.querySelector('.md').classList.remove('cursor'); streamEl = null; } break;
     case 'error': lastError = e.error; toast(e.error, true); if (streamEl) { streamEl.remove(); streamEl = null; } renderConversation().catch(() => {}); break;
   }
@@ -255,7 +261,7 @@ let voiceCfg = { stt: { kind: 'none' }, tts: { kind: 'browser' } }, rec = null, 
 function micState(s) { $('#mic-state').textContent = s; }
 async function startRec() {
   if (rec || busy) return;
-  if (voiceCfg.stt.kind !== 'sidecar') { toast('Speech-to-text is off. Settings → Voice → Local sidecar (see JARVIS_SETUP_WINDOWS.md).', true); return; }
+  if (voiceCfg.stt.kind === 'none') { toast('Speech-to-text is off. Turn it on in Settings → Voice.', true); return; }
   ttsStop();
   try { recStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
   catch (e) { micState(e.name === 'NotAllowedError' ? 'blocked' : 'unavailable'); toast(e.name === 'NotAllowedError' ? 'Microphone permission denied. Allow it in the browser address bar to use push-to-talk.' : `No microphone: ${e.message}`, true); return; }
@@ -273,10 +279,11 @@ function stopRec() { if (rec && rec.state !== 'inactive') rec.stop(); }
 async function finishRec() {
   clearInterval(recTimer); $('#ptt').classList.remove('on'); $('#rec-ind').hidden = true;
   recStream.getTracks().forEach(t => t.stop()); recStream = null; analyser = null; micState('off'); // microphone released after every utterance
-  const blob = new Blob(recChunks, { type: rec.mimeType || 'audio/webm' }); rec = null;
+  let blob = new Blob(recChunks, { type: rec.mimeType || 'audio/webm' }); rec = null;
   if (Date.now() - recStart < 350 || blob.size < 1500) { clientState = null; applyState(); toast('Hold the button (or Space) while speaking.'); return; }
   clientState = 'transcribing'; applyState();
   try {
+    try { blob = await toWav16k(blob); } catch { /* keep the original encoding; the sidecar can decode it */ }
     const r = await fetch('/api/voice/stt', { method: 'POST', headers: { 'content-type': blob.type }, body: blob });
     const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Transcription failed');
     clientState = null; applyState();
@@ -284,6 +291,20 @@ async function finishRec() {
     $('#caption').textContent = `“${j.text.trim()}”`;
     ask(j.text, 'voice');
   } catch (e) { clientState = null; serverState = 'error'; lastError = e.message; applyState(); toast(e.message, true); }
+}
+/** 16 kHz mono 16-bit PCM WAV — what Windows' recognizer needs, and what Whisper models use internally. */
+async function toWav16k(blob) {
+  audioCtx ||= new AudioContext();
+  const decoded = await audioCtx.decodeAudioData(await blob.arrayBuffer());
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * 16000)), 16000);
+  const src = off.createBufferSource(); src.buffer = decoded; src.connect(off.destination); src.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); str(8, 'WAVE'); str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) { const x = Math.max(-1, Math.min(1, pcm[i])); v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+  return new Blob([v], { type: 'audio/wav' });
 }
 const ptt = $('#ptt');
 ptt.addEventListener('pointerdown', e => { e.preventDefault(); ptt.setPointerCapture(e.pointerId); startRec(); });
@@ -343,10 +364,10 @@ function renderLlm(s) {
   if (s.ok && serverState === 'error' && !busy) { serverState = 'idle'; lastError = ''; applyState(); }   // recovered
 }
 function renderVoice() {
-  $('#stt-state').textContent = voiceCfg.stt.kind === 'sidecar' ? (voiceCfg.sttHealth?.ok ? 'local ✓' : 'sidecar offline') : 'off';
+  $('#stt-state').textContent = voiceCfg.stt.kind === 'sidecar' ? (voiceCfg.sttHealth?.ok ? 'Whisper ✓' : 'sidecar offline') : voiceCfg.stt.kind === 'windows' ? (voiceCfg.sttHealth?.ok === false ? 'Windows ✗' : 'Windows ✓') : 'off';
   $('#tts-state').textContent = voiceCfg.tts.kind === 'browser' ? (localVoices().length ? `Windows voice ✓` : 'no local voice found') : voiceCfg.tts.kind === 'sidecar' ? (voiceCfg.ttsHealth?.ok ? 'local ✓' : 'sidecar offline') : 'off';
-  $('#ptt').disabled = voiceCfg.stt.kind !== 'sidecar';
-  $('#ptt').title = voiceCfg.stt.kind === 'sidecar' ? 'Hold to talk · hold Space' : 'Speech-to-text is off — enable the local sidecar in Settings';
+  $('#ptt').disabled = voiceCfg.stt.kind === 'none';
+  $('#ptt').title = voiceCfg.stt.kind !== 'none' ? 'Hold to talk · hold Space' : 'Speech-to-text is off — turn it on in Settings → Voice';
 }
 async function refreshHud() {
   try {
@@ -354,7 +375,7 @@ async function refreshHud() {
     $('#hud-project').textContent = h.active_project?.name || '—';
     $('#hud-tasks').textContent = h.open_tasks; $('#hud-due').textContent = `${h.due_today} / ${h.overdue}`; $('#hud-recs').textContent = h.open_recs; $('#hud-pending').textContent = h.pending_confirmations;
     $('#sys-mem').textContent = `${h.system.memory.used_pct}% of ${h.system.memory.total_gb} GB`; $('#sys-mem-bar').style.width = h.system.memory.used_pct + '%';
-    $('#sys-cpu').textContent = h.system.load_1m ? `load ${h.system.load_1m.toFixed(2)} · ${h.system.cpu_cores} cores` : `${h.system.cpu_cores} cores`;
+    $('#sys-cpu').textContent = h.system.cpu_pct != null ? `${h.system.cpu_pct}% · ${h.system.cpu_cores} cores` : `${h.system.cpu_cores} cores`;
     $('#activity').innerHTML = h.activity.map(a => `<li>${new Date(a.occurred_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${esc(a.entity_type)} ${esc(a.action)}${a.actor !== 'user' ? ` · ${esc(a.actor)}` : ''}</li>`).join('') || '<li>No activity yet</li>';
     notifCount = h.notifications.length; $('#notif-count').textContent = notifCount || '';
     renderLlm(h.llm);
@@ -383,12 +404,33 @@ async function openSettings() {
   F.persona_name.value = c.persona.name; F.persona_style.value = c.persona.style; F.persona_custom.value = c.persona.custom || '';
   F.stt_kind.value = c.voice.stt.kind; F.tts_kind.value = c.voice.tts.kind; F.voice_url.value = c.voice.stt.baseUrl; F.tts_voice.value = c.voice.tts.voice || '';
   F.desktop_tools.checked = !!c.desktop_tools;
+  F.context_tokens.value = c.context_tokens || ''; F.reasoning.value = c.reasoning || 'auto';
+  renderDiagnostics();
   $('#settings-msg').textContent = c.in_docker ? 'Running in Docker: your PC is host.docker.internal, not 127.0.0.1.' : '';
   $('#settings').hidden = false;
   const vh = await api('GET', '/voice/health').catch(() => null);
   $('#voice-health').textContent = vh ? `STT: ${vh.stt.kind}${vh.stt.kind === 'sidecar' ? (vh.stt.ok ? ` ✓ ${vh.stt.stt || ''}` : ` ✗ ${vh.stt.error || ''}`) : ''} · TTS: ${vh.tts.kind}${vh.tts.kind === 'sidecar' ? (vh.tts.ok ? ` ✓ ${vh.tts.tts || ''}` : ` ✗ ${vh.tts.error || ''}`) : vh.tts.kind === 'browser' ? ` (${localVoices().length} offline Windows voices)` : ''}` : '';
 }
 $('#btn-settings').addEventListener('click', openSettings);
+async function renderDiagnostics() {
+  const el = $('#diag');
+  try {
+    const d = await api('GET', '/assistant/diagnostics');
+    const a = d.model.auto_selected, c = d.model.calibration, st = d.model.status;
+    const row = (label, cls, text) => `<div>${esc(label)}: <b class="${cls}">${text}</b></div>`;
+    el.innerHTML = [
+      row('Database', 'ok', d.database.mode === 'embedded' ? `built in ✓ <span class="help">(${esc(d.database.dir || '')})</span>` : 'your PostgreSQL ✓'),
+      row('Model', st?.ok ? 'ok' : 'bad', d.model.provider.model ? `${esc(d.model.provider.kind)} · ${esc(d.model.provider.model)} ${st?.ok ? '✓' : '✗ ' + esc(st?.error || 'offline')}` : esc(a?.reason || 'looking for your local model runtime…')),
+      a?.ok ? `<div class="help">Chosen automatically because ${esc(a.reason)}.</div>` : '',
+      c ? row('Self-test', c.ok ? 'ok' : 'bad', c.ok ? `passed — tool calling ${esc(c.tool_mode)} (native ${c.results?.native?.ok ?? '?'}/2${c.results?.prompt ? `, prompt ${c.results.prompt.ok}/2` : ''}), streaming ${c.streaming ? '✓' : '✗'}, cites records ${c.results?.grounding?.cites_record ? '✓' : '✗'}, context ${c.context_budget} tokens${c.thinking_model ? ', reasoning model' : ''}` : esc(c.error || 'failed')) : row('Self-test', 'warn', d.model.provider.model ? 'running…' : 'waits for a model'),
+      row('Voice input', d.voice.stt === 'none' ? 'warn' : (d.voice.selftest?.ok === false ? 'bad' : 'ok'), d.voice.stt === 'windows' ? `Windows speech recognition${d.voice.selftest ? (d.voice.selftest.ok ? ' — self-test passed' : ` — self-test: ${esc(d.voice.selftest.error || `heard "${d.voice.selftest.text}"`)}`) : ''}` : d.voice.stt === 'sidecar' ? 'faster-whisper sidecar' : 'off'),
+      row('Voice output', d.voice.tts === 'none' || (d.voice.tts === 'browser' && !localVoices().length) ? 'warn' : 'ok', d.voice.tts === 'browser' ? `Windows voices (${localVoices().length} offline voice${localVoices().length === 1 ? '' : 's'} found)` : d.voice.tts === 'sidecar' ? 'Kokoro / Piper sidecar' : 'off'),
+      d.launcher.runtime_started ? `<div class="help">Started ${esc(d.launcher.runtime_started)} for you.</div>` : '',
+    ].join('');
+  } catch (e) { el.textContent = e.message; }
+}
+$('#btn-selftest').addEventListener('click', async () => { $('#diag').insertAdjacentHTML('afterbegin', '<div class="warn">Running the self-test against your model…</div>'); await api('POST', '/assistant/self-test').catch(e => toast(e.message, true)); renderDiagnostics(); });
+$('#btn-autoselect').addEventListener('click', async () => { $('#diag').insertAdjacentHTML('afterbegin', '<div class="warn">Looking for your models…</div>'); const s = await api('POST', '/assistant/auto-select').catch(e => ({ ok: false, error: e.message })); if (!s.ok) toast(s.error || s.reason || 'No model runtime found', true); await openSettings(); });
 F.kind.addEventListener('change', () => { F.baseUrl.value = { ollama: 'http://127.0.0.1:11434', lmstudio: 'http://127.0.0.1:1234/v1', llamacpp: 'http://127.0.0.1:8080/v1', openai: 'http://127.0.0.1:8000/v1', mock: 'mock://' }[F.kind.value]; $('#model-select').innerHTML = '<option value="">— load models —</option>'; });
 const fmtGB = b => (b ? `${(b / 1e9).toFixed(1)} GB` : '');
 $('#load-models').addEventListener('click', async () => {
@@ -416,6 +458,8 @@ F.addEventListener('submit', async e => {
       persona: { name: F.persona_name.value.trim() || 'JARVIS', style: F.persona_style.value, custom: F.persona_custom.value },
       voice: { stt: { kind: F.stt_kind.value, baseUrl: url }, tts: { kind: F.tts_kind.value, baseUrl: url, voice: F.tts_voice.value.trim() }, wake: { enabled: false, phrase: 'hey jarvis' } },
       desktop_tools: F.desktop_tools.checked,
+      context_tokens: /^\d+$/.test(F.context_tokens.value.trim()) ? Number(F.context_tokens.value.trim()) : null,
+      reasoning: F.reasoning.value,
     });
     $('#settings-msg').textContent = '✓ Saved'; await loadSettings(); const h = await api('GET', '/assistant/health'); renderLlm(h);
     toast(h.ok ? `Connected to ${h.model}` : `Saved — but the model is not reachable: ${h.error}`, !h.ok);

@@ -4,3 +4,4 @@ data/private/
 eval/private/
 test-results/
 *.log
+.nexus-test-data/

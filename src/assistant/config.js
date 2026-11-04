@@ -12,11 +12,17 @@ const DEFAULTS = {
   tool_mode: process.env.NEXUS_TOOL_MODE || 'auto',            // auto | native | prompt | off
   persona: { name: 'JARVIS', style: 'default', custom: '' },
   voice: {
-    stt: { kind: process.env.NEXUS_STT || 'none', baseUrl: process.env.NEXUS_VOICE_URL || 'http://127.0.0.1:8765' },     // none | sidecar
+    // none | windows (built-in, offline, no install) | sidecar (faster-whisper). Windows defaults to its built-in recognizer.
+    stt: { kind: process.env.NEXUS_STT || (process.platform === 'win32' ? 'windows' : 'none'), baseUrl: process.env.NEXUS_VOICE_URL || 'http://127.0.0.1:8765' },
     tts: { kind: process.env.NEXUS_TTS || 'browser', baseUrl: process.env.NEXUS_VOICE_URL || 'http://127.0.0.1:8765', voice: '' }, // none | browser | sidecar
     wake: { enabled: false, phrase: 'hey jarvis' },
   },
   desktop_tools: false,
+  context_tokens: Number(process.env.NEXUS_LLM_CTX_TOKENS) || null,   // null = auto (model's context, capped at NEXUS_LLM_MAX_CTX)
+  reasoning: 'auto',                                                   // auto | off — for models that can "think" before answering
+  calibration: null,                                                   // set by the first-run self-test: { model, tool_mode, at, results }
+  auto_selected: null,                                                 // set when JARVIS picked the model itself: { model, reason, at }
+  voice_selftest: null,                                                // Windows speech loop-back test result, set at startup
 };
 
 const DEFAULT_URLS = {
@@ -32,11 +38,13 @@ async function getConfig() {
   const rows = (await pool.query('SELECT key, value FROM assistant_setting')).rows;
   const saved = Object.fromEntries(rows.map(r => [r.key, r.value]));
   const cfg = JSON.parse(JSON.stringify(DEFAULTS));
-  for (const k of Object.keys(saved)) cfg[k] = typeof cfg[k] === 'object' && !Array.isArray(cfg[k]) ? deepMerge(cfg[k], saved[k]) : saved[k];
+  // Merge objects key by key; anything else (including defaults that are null) is simply replaced by the saved value.
+  const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  for (const k of Object.keys(saved)) cfg[k] = isObj(cfg[k]) && isObj(saved[k]) ? deepMerge(cfg[k], saved[k]) : saved[k];
   if (!cfg.provider.baseUrl) cfg.provider.baseUrl = hostUrl(DEFAULT_URLS[cfg.provider.kind] || '');
   return cfg;
 }
-function deepMerge(a, b) { const o = { ...a }; for (const [k, v] of Object.entries(b || {})) o[k] = v && typeof v === 'object' && !Array.isArray(v) && a[k] && typeof a[k] === 'object' ? deepMerge(a[k], v) : v; return o; }
+function deepMerge(a, b) { const o = { ...(a || {}) }; for (const [k, v] of Object.entries(b || {})) o[k] = v && typeof v === 'object' && !Array.isArray(v) && a?.[k] && typeof a[k] === 'object' && !Array.isArray(a[k]) ? deepMerge(a[k], v) : v; return o; }
 
 async function setConfig(patch) {
   for (const [k, v] of Object.entries(patch)) {
@@ -72,7 +80,12 @@ async function assertLocalEndpoint(url) {
 
 /** Probe the well-known local ports for each runtime. Returns what actually answered. */
 async function discover({ extra = [] } = {}) {
-  const cands = [
+  // NEXUS_DISCOVERY_URLS="ollama=http://127.0.0.1:11500,lmstudio=http://192.168.1.5:1234/v1" adds candidates;
+  // NEXUS_DISCOVERY_ONLY=1 probes only those (used by tests so a real runtime on the machine can't interfere).
+  const fromEnv = String(process.env.NEXUS_DISCOVERY_URLS || '').split(',').map(s => s.trim()).filter(Boolean).map(s => { const [kind, ...u] = s.split('='); return { kind, baseUrl: u.join('=') }; });
+  if (process.env.NEXUS_DISCOVERY_ONLY === '1') extra = [...fromEnv, ...extra];
+  const cands = process.env.NEXUS_DISCOVERY_ONLY === '1' ? extra : [
+    ...fromEnv,
     ...Object.entries(DEFAULT_URLS).map(([kind, url]) => ({ kind, baseUrl: url })),
     ...(IN_DOCKER ? Object.entries(DEFAULT_URLS).map(([kind, url]) => ({ kind, baseUrl: url.replace('127.0.0.1', 'host.docker.internal') })) : []),
     { kind: 'llamacpp', baseUrl: 'http://127.0.0.1:8081/v1' },

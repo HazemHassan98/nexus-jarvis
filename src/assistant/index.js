@@ -48,7 +48,22 @@ function startScheduler() {
     try { const now = new Date(); const due = (await pool.query(`SELECT * FROM notification WHERE read_at IS NULL AND due_at > $1 AND due_at <= $2`, [last, now])).rows; last = now; for (const n of due) broadcast({ type: 'notification', notification: n }); } catch { /* db down: retry next tick */ }
   }, 30000));
   timers.push(setInterval(() => checkLlm().catch(() => {}), Number(process.env.NEXUS_LLM_HEALTH_EVERY_S || 20) * 1000));
+  // Zero-touch: choose a model / self-test now, then keep retrying quietly until a model runtime is available.
+  if (process.env.NEXUS_AUTOCONFIG !== '0') {
+    autoEnabled = true;
+    runAuto();
+    timers.push(setInterval(async () => {
+      const c = await cfgMod.getConfig().catch(() => null);
+      if (c && c.provider.kind !== 'mock' && (!c.provider.model || !c.calibration || c.calibration.model !== c.provider.model)) runAuto();
+    }, Number(process.env.NEXUS_AUTOCONFIG_RETRY_S || 60) * 1000));
+  }
   timers.forEach(t => t.unref?.());
+}
+let autoEnabled = false;
+function runAuto(opts = {}) {
+  return require('./autoconfig').autoConfigure({ ...opts, notify, log: m => console.log(m) })
+    .then(s => { broadcast({ type: 'autoconfig', status: s }); checkLlm().catch(() => {}); return s; })
+    .catch(e => { console.error('[jarvis] auto-setup:', e.message); return { ok: false, error: e.message }; });
 }
 
 // ---------------------------------------------------------------- HTTP routes
@@ -59,8 +74,10 @@ function mount(app, h) {
       provider: z.object({ kind: z.enum(['ollama', 'lmstudio', 'llamacpp', 'openai', 'mock']), baseUrl: z.string().max(300).optional(), model: z.string().max(200).optional(), apiKey: z.string().max(300).optional() }).optional(),
       tool_mode: z.enum(['auto', 'native', 'prompt', 'off']).optional(),
       persona: z.object({ name: z.string().trim().min(1).max(40), style: z.enum(['default', 'concise', 'formal', 'warm', 'custom']), custom: z.string().max(1500).optional() }).optional(),
-      voice: z.object({ stt: z.object({ kind: z.enum(['none', 'sidecar']), baseUrl: z.string().max(300) }), tts: z.object({ kind: z.enum(['none', 'browser', 'sidecar']), baseUrl: z.string().max(300), voice: z.string().max(100).optional() }), wake: z.object({ enabled: z.boolean(), phrase: z.string().max(60) }) }).optional(),
+      voice: z.object({ stt: z.object({ kind: z.enum(['none', 'windows', 'sidecar']), baseUrl: z.string().max(300) }), tts: z.object({ kind: z.enum(['none', 'browser', 'sidecar']), baseUrl: z.string().max(300), voice: z.string().max(100).optional() }), wake: z.object({ enabled: z.boolean(), phrase: z.string().max(60) }) }).optional(),
       desktop_tools: z.boolean().optional(),
+      context_tokens: z.number().int().min(1024).max(262144).nullable().optional(),
+      reasoning: z.enum(['auto', 'off']).optional(),
     }).strict();
     const patch = S.parse(req.body);
     if (patch.provider) {
@@ -70,11 +87,25 @@ function mount(app, h) {
       if (patch.provider.kind !== cur.kind && !patch.provider.baseUrl) patch.provider.baseUrl = '';
     }
     if (patch.voice) { await cfgMod.assertLocalEndpoint(patch.voice.stt.baseUrl); await cfgMod.assertLocalEndpoint(patch.voice.tts.baseUrl); }
+    const before = (await cfgMod.getConfig()).provider.model;
     await cfgMod.setConfig(patch);
     checkLlm().catch(() => {});
+    if (autoEnabled && patch.provider?.model && patch.provider.model !== before) setImmediate(() => runAuto({ recalibrate: true }));   // self-test the newly chosen model
     const c = await cfgMod.getConfig(); return { ...c, provider: { ...c.provider, apiKey: c.provider.apiKey ? '••••' : '' } };
   }));
   app.get('/api/assistant/discover', h(() => cfgMod.discover()));
+  // Zero-touch setup status + manual re-runs from the Diagnostics panel.
+  app.get('/api/assistant/diagnostics', h(async () => {
+    const c = await cfgMod.getConfig();
+    return {
+      database: { mode: process.env.NEXUS_DB_MODE || 'external', dir: process.env.NEXUS_DB_DIR || null },
+      model: { provider: { kind: c.provider.kind, baseUrl: c.provider.baseUrl, model: c.provider.model }, status: llmStatus, auto_selected: c.auto_selected, calibration: c.calibration },
+      voice: { stt: c.voice.stt.kind, tts: c.voice.tts.kind, selftest: c.voice_selftest || null },
+      launcher: { runtime_started: process.env.NEXUS_RUNTIME_STARTED || null, sidecar_started: process.env.NEXUS_SIDECAR_STARTED || null },
+    };
+  }));
+  app.post('/api/assistant/self-test', h(() => runAuto({ recalibrate: true })));
+  app.post('/api/assistant/auto-select', h(() => runAuto({ force: true })));
   app.post('/api/assistant/models', h(async req => {
     const b = z.object({ kind: z.enum(['ollama', 'lmstudio', 'llamacpp', 'openai', 'mock']), baseUrl: z.string().max(300).optional(), apiKey: z.string().max(300).optional() }).parse(req.body);
     const url = b.baseUrl || cfgMod.DEFAULT_URLS[b.kind]; await cfgMod.assertLocalEndpoint(url);
@@ -133,10 +164,26 @@ function mount(app, h) {
   app.get('/api/voice/health', h(async () => {
     const c = (await cfgMod.getConfig()).voice; const out = { stt: { kind: c.stt.kind }, tts: { kind: c.tts.kind }, wake: c.wake };
     for (const k of ['stt', 'tts']) if (c[k].kind === 'sidecar') { try { const r = await fetch(c[k].baseUrl.replace(/\/+$/, '') + '/health', { signal: AbortSignal.timeout(2500) }); out[k] = { kind: 'sidecar', ok: r.ok, ...(await r.json().catch(() => ({}))) }; } catch (e) { out[k] = { kind: 'sidecar', ok: false, error: `sidecar unreachable: ${e.cause?.code || e.message}` }; } }
+    if (c.stt.kind === 'windows') {
+      const ok = require('./winstt').available();
+      const st = (await cfgMod.getConfig()).voice_selftest;
+      out.stt = { kind: 'windows', ok: ok && st?.ok !== false, stt: 'Windows speech recognition (offline, basic accuracy)', selftest: st || null, error: ok ? (st?.ok === false ? `self-test: ${st.error || `heard "${st.text}"`}` : undefined) : 'only available on Windows' };
+    }
     return out;
   }));
   app.post('/api/voice/stt', express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '15mb' }), h(async req => {
     if (!req.body?.length) throw Object.assign(new Error('No audio received'), { status: 400 });
+    const sttCfg = (await cfgMod.getConfig()).voice.stt;
+    if (sttCfg.kind === 'windows') {
+      const win = require('./winstt');
+      if (!win.available()) throw Object.assign(new Error('Windows speech recognition is only available when NEXUS runs on Windows.'), { status: 409 });
+      const buf = req.body;
+      if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') throw Object.assign(new Error('Windows recognition needs WAV audio — reload the JARVIS page.'), { status: 415 });
+      const fs = require('fs'), os = require('os'), path = require('path');
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-stt-')), file = path.join(dir, 'utterance.wav');
+      fs.writeFileSync(file, buf);
+      try { return await win.windowsStt({ wav: file }); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    }
     const base = await voiceUrl('stt');
     const r = await fetch(base + '/stt', { method: 'POST', headers: { 'content-type': req.headers['content-type'] || 'application/octet-stream' }, body: req.body, signal: AbortSignal.timeout(60000) }).catch(e => { throw Object.assign(new Error(`STT sidecar unreachable: ${e.cause?.code || e.message}`), { status: 502 }); });
     const j = await r.json().catch(() => ({}));

@@ -1,110 +1,50 @@
-# JARVIS on Windows: connecting to the model you already have
+# JARVIS on Windows
 
-JARVIS uses the model runtime that is **already installed on your PC**. Nothing in these steps downloads or replaces a model; the optional voice section says exactly what it downloads and asks you to opt in.
-
-The cloud session that built this could not see your PC. Step 1 is therefore a discovery script **you** run.
+**Normal setup: double-click `Start JARVIS.cmd`.** `START_HERE.md` lists what it does automatically and the one-time prompts Windows may show. Everything below is for checking, tuning, or doing it by hand.
 
 ---
 
-## 0. One-time prerequisites
+## How JARVIS finds and uses your model
 
-| Need | Check | If missing |
+On every start, `src/main.js` does the following:
+
+1. Checks whether a runtime answers on its usual port: **Ollama** `127.0.0.1:11434`, **LM Studio** `:1234`, **llama.cpp** `:8080`.
+2. If none answers, starts one that is installed: `ollama serve`, or `lms server start`. It never downloads or installs a runtime or a model.
+3. Once the server is up, discovers the installed models and **chooses one**. The order of preference is:
+   - a model already loaded in memory
+   - one that supports tool calling (Ollama reports this per model)
+   - the most recently installed
+
+   Embedding-only models are never chosen. The reason is shown in Settings → Status.
+4. **Self-tests** the model with two tool-calling questions (native first, then the text protocol if needed), a streaming check, and a grounding question. It saves the tool mode that works. This takes 10 s to 3 min, depending on model size and whether the model was already loaded.
+5. If no runtime is running at all, JARVIS keeps checking every minute. **Start Ollama or LM Studio whenever you like and JARVIS connects by itself.**
+
+To change model, open ⚙ Settings → Load installed models → pick one → Save. The new model is self-tested automatically.
+
+### Context window (handled automatically)
+
+JARVIS sends about 3,000 tokens of instructions, tool definitions and your records on every turn, plus the conversation.
+
+- **Ollama:** JARVIS sets `num_ctx` explicitly on every request, to your model's maximum capped at 8,192 tokens. Without this, Ollama's small default window silently drops the start of the prompt. The value stays the same between requests, so Ollama doesn't reload the model.
+- **LM Studio / llama.cpp:** the window is fixed when the model is loaded. JARVIS reads it where the server reports it (llama.cpp `/props`, LM Studio `/api/v0`). Otherwise it assumes 4,096 tokens.
+- **Long conversations:** older exchanges are left out first; the rules and your records are never cut. If a server still reports overflow, the error says what to change. For more room, load the model with a larger context (LM Studio: model settings → Context Length) and enter that number in Settings → Context window.
+
+### Reasoning models (Qwen3, DeepSeek-R1, gpt-oss…)
+
+Their "thinking" is never shown, stored or spoken. While it happens, the core shows **THINKING · Reasoning… N characters**. To get faster replies, turn Settings → Reasoning off.
+
+## Voice
+
+| | Default (no install) | Best quality (optional) |
 |---|---|---|
-| Node.js 20+ | `node --version` | Install the LTS build from nodejs.org |
-| PostgreSQL 14+ | `psql --version` | Install it from postgresql.org (installer includes pgAdmin), or use Docker: `docker run -d --name nexus-pg -e POSTGRES_PASSWORD=nexus -p 127.0.0.1:5432:5432 postgres:16` |
-| The NEXUS code | — | Clone the repo, then run the commands below |
+| Speech-to-text | **Windows speech recognition**, offline. Its accuracy is basic, best with clear English. | **faster-whisper** sidecar |
+| Voice output | **Windows voices**, offline. Only voices marked local are used. | **Kokoro** or **Piper** sidecar |
 
-In the `nexus` folder:
+On Windows, JARVIS runs a **voice self-test** at startup: it speaks a phrase with a Windows voice into a file, then recognises it. The result is in Settings → Status. If it says *no recognizer installed*, add a speech language in Windows Settings → Time & language → Speech, or set up the sidecar.
 
-```powershell
-copy .env.example .env
-npm install
-```
+### Optional: the high-quality voice sidecar
 
-Create the databases. If you use the Docker Postgres, the user is `postgres` and the password is `nexus`; put the same values in `.env`.
-
-```powershell
-psql -U postgres -c "CREATE USER nexus WITH PASSWORD 'nexus' CREATEDB;" -c "CREATE DATABASE nexus OWNER nexus;" -c "CREATE DATABASE nexus_test OWNER nexus;"
-```
-
-```powershell
-npm run db:migrate
-```
-
-## 1. Discover what is already installed (read-only)
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\windows\discover.ps1
-```
-
-The script prints, and saves to `jarvis-discovery.json`:
-
-- CPU, RAM, GPU(s) and **real VRAM** (via `nvidia-smi` or the driver registry; WMI's `AdapterRAM` is wrong above 4 GB)
-- which runtimes are running or installed: **Ollama**, **LM Studio**, **llama.cpp `llama-server`**, and other OpenAI-compatible servers on common or custom ports
-- every installed model: name, size, parameter count, quantisation, and, for Ollama, **whether it supports tool calling** and its context length
-- which models are currently loaded and how much of each sits in VRAM
-- a one-prompt **streaming check** against a model you already have
-- a warning if `OLLAMA_HOST=0.0.0.0` exposes Ollama to your network
-
-You can also detect from inside the app: JARVIS → ⚙ Settings → **Detect local runtimes**.
-
-## 2. Make sure your runtime's API is on
-
-| Runtime | Default endpoint | How to turn the API on | Tool calling |
-|---|---|---|---|
-| **Ollama** | `http://127.0.0.1:11434` | It's on whenever the Ollama tray app is running. Check with `ollama list`. | Native, if the model's capabilities include `tools` (the discovery script shows this) |
-| **LM Studio** | `http://127.0.0.1:1234/v1` | Developer tab → **Start Server**, or run `lms server start`. Load a model first. | Native for models LM Studio marks as tool-capable; otherwise use *Prompt protocol* |
-| **llama.cpp** | `http://127.0.0.1:8080/v1` | `llama-server -m <your-model>.gguf --port 8080 --jinja` (`--jinja` enables tool calling via the model's chat template) | Native with `--jinja` |
-| **Other OpenAI-compatible** (Jan, text-generation-webui, vLLM, LocalAI…) | its `/v1` URL | per tool | Try native; fall back to prompt protocol |
-
-Keep the runtime bound to **127.0.0.1**. NEXUS talks to it server-to-server, so no CORS changes are needed.
-
-## 3. Start NEXUS and select your model
-
-```powershell
-scripts\windows\start-jarvis.bat
-```
-
-Or run `npm start` and open http://127.0.0.1:3000/jarvis.html.
-
-Then:
-
-1. Click **⚙ Settings**, then **Detect local runtimes**, and click the green entry. Alternatively, pick the runtime and endpoint manually.
-2. Click **Load installed models** and choose your model. The list shows size, parameters, quantisation, and "tools ✓" or "no native tools".
-3. Set **Tool calling** to **Auto**. For a model marked "no native tools", choose **Prompt protocol**.
-4. Click **Save**. The Model panel in the HUD should read **ONLINE**, with your model name and latency.
-
-To pre-configure it instead, set these in `.env`:
-
-```
-NEXUS_LLM_PROVIDER=ollama
-NEXUS_LLM_MODEL=<exact name from `ollama list`>
-```
-
-## 4. Measure your model (recommended, about 2–5 minutes)
-
-```powershell
-npm run assistant:bench
-```
-
-This writes `eval/assistant-bench-<model>.md`. It reports:
-
-- time to first token and tokens per second
-- how often the model returns **valid** tool calls, both natively and with the prompt protocol, plus a recommended tool mode
-- whether answers cite the right records, and whether the model says "not found" when the answer isn't in the records
-- how often the model **tries** to follow an injected instruction hidden in an email. The confirmation gate blocks it either way.
-
-Use the recommended tool mode it prints. If grounding is poor, a larger model you already have will usually do better.
-
-## 5. Voice (optional)
-
-**Voice output works with no setup.** In Settings → Voice output, choose **Windows voices**. That uses the speech voices installed with Windows, offline. JARVIS shows how many local voices it found, and lists them under "Voice name".
-
-**Speech-to-text, and higher-quality voices,** use the local sidecar (Python 3.10–3.12):
-
-```powershell
-cd voice-sidecar
-```
+You need Python 3.10–3.12. This is a one-time setup, and these are the only steps in this guide that download a model, which is why they're opt-in. In the `nexus\voice-sidecar` folder:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -114,66 +54,49 @@ py -3.12 -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 ```
 
-**Speech-to-text (faster-whisper)** needs a Whisper model. This is a download, so you choose:
-
-- Option A, allow a one-time download:
-
-  ```powershell
-  $env:NEXUS_ALLOW_MODEL_DOWNLOAD="1"; $env:NEXUS_STT_MODEL="base.en"
-  ```
-
-  `base.en` is about 145 MB, `small.en` about 480 MB.
-- Option B, an existing CTranslate2 Whisper folder: set `NEXUS_STT_MODEL=C:\path\to\model-dir`.
-- NVIDIA GPU: set `NEXUS_STT_DEVICE=cuda` (requires cuBLAS/cuDNN 12 per the faster-whisper docs). Otherwise CPU int8 is used, which is fine for short push-to-talk clips.
-
-**Kokoro voices (optional):** download `kokoro-v1.0.onnx` and `voices-v1.0.bin` (about 330 MB together) from the kokoro-onnx releases page, then:
-
 ```powershell
-$env:NEXUS_KOKORO_MODEL="C:\voices\kokoro-v1.0.onnx"; $env:NEXUS_KOKORO_VOICES="C:\voices\voices-v1.0.bin"; $env:NEXUS_KOKORO_VOICE="bm_george"
+$env:NEXUS_ALLOW_MODEL_DOWNLOAD="1"; .venv\Scripts\python server.py
 ```
 
-**Piper instead (GPL-3.0, runs as a separate program):**
+The last command downloads the `base.en` Whisper model (~145 MB) once.
+
+Once `.venv` exists, `Start JARVIS.cmd` starts the sidecar automatically and JARVIS switches to it. For Kokoro voices, set `NEXUS_KOKORO_MODEL` and `NEXUS_KOKORO_VOICES` to the downloaded `kokoro-v1.0.onnx` and `voices-v1.0.bin` files. For Piper (GPL-3.0, run as a separate program), set `NEXUS_TTS_ENGINE=piper`, `NEXUS_PIPER_EXE` and `NEXUS_PIPER_MODEL`. NVIDIA GPU: `NEXUS_STT_DEVICE=cuda`.
+
+**Wake word** ("hey jarvis") is not implemented yet. Push-to-talk is the only voice input. See JARVIS_ARCHITECTURE.md → Roadmap.
+
+## Checking your machine (optional, read-only)
 
 ```powershell
-$env:NEXUS_TTS_ENGINE="piper"; $env:NEXUS_PIPER_EXE="C:\piper\piper.exe"; $env:NEXUS_PIPER_MODEL="C:\piper\en_GB-alan-medium.onnx"
+powershell -ExecutionPolicy Bypass -File scripts\windows\discover.ps1
 ```
 
-Run the sidecar:
+This lists runtimes, installed models (with tool support), what is loaded in VRAM, GPU/VRAM, CPU and RAM, and runs one streaming check. It writes `jarvis-discovery.json`.
+
+For a longer measurement than the startup self-test, run:
 
 ```powershell
-.venv\Scripts\python server.py
+npm run assistant:bench
 ```
 
-It listens on `http://127.0.0.1:8765`. `start-jarvis.bat` starts it for you once `.venv` exists.
+## Using your own PostgreSQL instead of the built-in one
 
-Then, in JARVIS Settings → Voice:
+Set `DATABASE_URL` in `.env` (copy `.env.example`). NEXUS then uses that server and the built-in one never starts. Migrations still run automatically.
 
-- Speech-to-text: **Local sidecar**
-- Voice output: **Local sidecar** or **Windows voices**
-- URL: `http://127.0.0.1:8765`
+## If NEXUS runs in Docker
 
-**Using it:** hold the 🎙 button, or hold **Space**, while you speak, then release. The browser asks for microphone permission the first time. A red **● REC** indicator shows whenever the mic is recording, and the mic is released after every utterance. There is no always-on listening.
+Inside a container, `127.0.0.1` is the container. NEXUS detects Docker and probes `host.docker.internal` instead. If your runtime only listens on the Windows host's loopback and that isn't reachable, the simplest fix is to run NEXUS natively with `Start JARVIS.cmd`.
 
-**Wake word** ("hey jarvis") is not implemented yet. See JARVIS_ARCHITECTURE.md → Roadmap.
+## Troubleshooting
 
-## 6. If NEXUS runs in Docker
-
-Inside a container, `127.0.0.1` is the container itself. Use **`http://host.docker.internal:11434`** (or `:1234`, `:8080`). NEXUS detects Docker and probes those addresses automatically.
-
-With Docker Desktop this usually reaches a runtime bound to the Windows host's loopback. If it doesn't:
-
-- bind the runtime to your LAN IP, firewalled to local traffic only, rather than `0.0.0.0` on an open network; or, simpler,
-- run NEXUS natively with `npm start`. That's the recommended setup for a single-user desktop.
-
-## 7. Troubleshooting
-
-| Symptom | Cause / fix |
+| Symptom | What to do |
 |---|---|
-| HUD: OFFLINE, "Cannot reach … ECONNREFUSED" | The runtime isn't running, or its server API is off (step 2). |
-| "No model selected" | Settings → Load installed models → pick one → Save. |
-| "Model X is not installed on this runtime" | The name in settings doesn't match `ollama list` / `/v1/models` exactly. |
-| "Refusing non-local model endpoint" | Deliberate: NEXUS sends your records to the model. Only set `NEXUS_ALLOW_REMOTE_LLM=1` for a host you trust. |
-| Tool cards show `invalid` often | Run `npm run assistant:bench`; switch Tool calling to the recommended mode. |
-| First answer is slow | The runtime is loading the model into VRAM. Later answers are faster; Ollama keeps it loaded for 5 minutes by default. |
-| 🎙 is greyed out | Speech-to-text is off. Enable the sidecar (section 5). |
+| Status: "No local model runtime is answering yet" | Start Ollama or LM Studio. JARVIS connects within a minute, with no restart. |
+| Status: model ✗ "not installed on this runtime" | The model was removed. Settings → **Pick my model automatically**. |
+| Self-test: "did not answer within 3 minutes" | The model is probably too large for this PC's RAM/VRAM. Pick a smaller installed model in Settings. |
+| Self-test: tool calling "off" | The model can't call tools reliably. JARVIS still answers from your records, but can't propose changes. A model with tool support (shown as "tools ✓" in the model list) fixes this. |
+| Answer flagged "context window was full" | Load the model with a larger context and enter it in Settings → Context window. |
+| "NEXUS could not start: Cannot connect to the database" with `DATABASE_URL` set | Fix the URL, or remove it to use the built-in database. |
+| Built-in database won't start | Install the Microsoft Visual C++ Redistributable (x64) — the launcher normally does this — then start again. Data is in `%LOCALAPPDATA%\NEXUS\pgdata`. |
+| 🎙 shows "Windows ✗" | Settings → Status shows the voice self-test error. Add a Windows speech language, or set up the sidecar. |
 | "Microphone permission denied" | Click the lock icon in the address bar → Microphone → Allow. |
+| Port 3000 already in use | Set `PORT=3001` in `.env`. |

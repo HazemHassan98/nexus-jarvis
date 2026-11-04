@@ -1,5 +1,5 @@
-<#
-  NEXUS / JARVIS — local AI discovery for Windows. READ-ONLY: it installs, downloads and changes nothing.
+﻿<#
+  NEXUS / JARVIS - local AI discovery for Windows. READ-ONLY: it installs, downloads and changes nothing.
 
   Usage (PowerShell, from the nexus folder):
       powershell -ExecutionPolicy Bypass -File scripts\windows\discover.ps1
@@ -19,7 +19,7 @@ Write-Host "`n=== Hardware ===" -ForegroundColor Cyan
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $cs = Get-CimInstance Win32_ComputerSystem
 $os = Get-CimInstance Win32_OperatingSystem
-$report.hardware.cpu = "$($cpu.Name.Trim()) — $($cpu.NumberOfCores) cores / $($cpu.NumberOfLogicalProcessors) threads"
+$report.hardware.cpu = "$($cpu.Name.Trim()) - $($cpu.NumberOfCores) cores / $($cpu.NumberOfLogicalProcessors) threads"
 $report.hardware.ram_gb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
 $report.hardware.ram_free_gb = [math]::Round($os.FreePhysicalMemory * 1KB / 1GB, 1)
 $report.hardware.os = "$($os.Caption) $($os.Version)"

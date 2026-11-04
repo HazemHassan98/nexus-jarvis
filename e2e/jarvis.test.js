@@ -22,10 +22,10 @@ test('JARVIS: states, citations, confirmation, push-to-talk, voice output, offli
   await reset();
   const app = await start();
   const S = await loadScenario(app.call);
-  let sttBytes = 0;
+  let sttBytes = 0, sttFormat = null;
   const sc = http.createServer((req, res) => {
     if (req.url === '/health') return res.end('{"ok":true,"stt":"fake-stt","tts":"fake-tts"}');
-    if (req.url === '/stt') { req.on('data', c => (sttBytes += c.length)); return req.on('end', () => res.end('{"text":"What technical issues have I left unresolved?","language":"en","duration":1.1}')); }
+    if (req.url === '/stt') { const parts = []; req.on('data', c => { sttBytes += c.length; parts.push(c); }); return req.on('end', () => { const b = Buffer.concat(parts); sttFormat = { type: req.headers['content-type'], riff: b.toString('ascii', 0, 4), wave: b.toString('ascii', 8, 12), channels: b.readUInt16LE(22), rate: b.readUInt32LE(24), bits: b.readUInt16LE(34) }; res.end('{"text":"What technical issues have I left unresolved?","language":"en","duration":1.1}'); }); }
     if (req.url === '/tts') { req.resume(); return req.on('end', () => { res.setHeader('content-type', 'audio/wav'); res.end(wav()); }); }
     res.statusCode = 404; res.end();
   }).listen(0);
@@ -94,6 +94,7 @@ test('JARVIS: states, citations, confirmation, push-to-talk, voice output, offli
     assert.match(await page.locator('.msg.user').last().innerText(), /🎙/);
     assert.equal(await page.locator('#mic-state').innerText(), 'off', 'microphone released');
     assert.ok(sttBytes > 1500, `audio reached the STT sidecar (${sttBytes} bytes)`);
+    assert.deepEqual(sttFormat, { type: 'audio/wav', riff: 'RIFF', wave: 'WAVE', channels: 1, rate: 16000, bits: 16 }, 'browser converted the recording to 16 kHz mono PCM WAV');
     assert.ok((await states()).includes('transcribing'));
     await page.waitForFunction(() => document.body.dataset.state === 'idle');
     const [vm] = (await pool.query(`SELECT source FROM message WHERE content='What technical issues have I left unresolved?'`)).rows;

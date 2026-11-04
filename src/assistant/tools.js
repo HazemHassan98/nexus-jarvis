@@ -14,7 +14,7 @@ const briefing = require('../intel/briefing');
 
 const uuid = z.string().uuid();
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD');
-const MAX_RESULT_CHARS = 6000;
+const MAX_RESULT_CHARS = 3500;   // ≈1k tokens: tool results must leave room in an 8k context window
 
 async function resolveProject(ref) {
   if (!ref) return null;
@@ -173,11 +173,19 @@ const TOOLS = {
   },
 };
 
+// CPU utilisation from per-core time counters between two calls. Works on Windows, where os.loadavg() is always 0.
+const cpuTimes = () => os.cpus().reduce((a, c) => { const t = c.times; a.idle += t.idle; a.total += t.user + t.nice + t.sys + t.idle + t.irq; return a; }, { idle: 0, total: 0 });
+let lastCpu = cpuTimes();
+function cpuPercent() {
+  const now = cpuTimes(), dt = now.total - lastCpu.total, di = now.idle - lastCpu.idle; lastCpu = now;
+  return dt > 0 ? Math.max(0, Math.min(100, Math.round(100 * (1 - di / dt)))) : null;
+}
 function systemStatus() {
   const cpus = os.cpus();
   return {
     host: os.hostname(), platform: `${os.platform()} ${os.release()}`, cpu_model: cpus[0]?.model, cpu_cores: cpus.length,
-    load_1m: os.loadavg()[0], // 0 on Windows (not supported by Node there)
+    cpu_pct: cpuPercent(),
+    load_1m: os.loadavg()[0], // always 0 on Windows
     memory: { total_gb: +(os.totalmem() / 2 ** 30).toFixed(1), free_gb: +(os.freemem() / 2 ** 30).toFixed(1), used_pct: Math.round((1 - os.freemem() / os.totalmem()) * 100) },
     uptime_h: +(os.uptime() / 3600).toFixed(1),
   };

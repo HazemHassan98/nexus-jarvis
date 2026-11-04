@@ -77,24 +77,27 @@ function ollama({ baseUrl = 'http://127.0.0.1:11434' } = {}) {
     async health() { const t = Date.now(); const v = await fetchJson(`${base}/api/version`, { timeoutMs: 3000 }); return { ok: true, latency_ms: Date.now() - t, version: v.version }; },
     async listModels() {
       const r = await fetchJson(`${base}/api/tags`);
-      return (r.models || []).map(m => ({ id: m.name || m.model, size_bytes: m.size, details: { family: m.details?.family, parameter_size: m.details?.parameter_size, quantization: m.details?.quantization_level } }));
+      return (r.models || []).map(m => ({ id: m.name || m.model, size_bytes: m.size, ...(m.modified_at ? { modified_at: m.modified_at } : {}), details: { family: m.details?.family, parameter_size: m.details?.parameter_size, quantization: m.details?.quantization_level } }));
     },
     async running() { try { return (await fetchJson(`${base}/api/ps`, { timeoutMs: 3000 })).models || []; } catch { return []; } },
     async capabilities(model) {
       try {
         const r = await fetchJson(`${base}/api/show`, { method: 'POST', body: { model } });
         const caps = r.capabilities || [];
-        return { tools: caps.length ? caps.includes('tools') : (/\{\{-?\s*if \.Tools/.test(r.template || '') ? true : null), streaming: true, context_length: Object.entries(r.model_info || {}).find(([k]) => k.endsWith('.context_length'))?.[1] ?? null };
+        return { tools: caps.length ? caps.includes('tools') : (/\{\{-?\s*if \.Tools/.test(r.template || '') ? true : null), thinking: caps.includes('thinking'), embedding_only: caps.length > 0 && !caps.includes('completion'), streaming: true, context_length: Object.entries(r.model_info || {}).find(([k]) => k.endsWith('.context_length'))?.[1] ?? null };
       } catch { return { tools: null, streaming: true }; }
     },
     async *chat({ model, messages, tools, signal, options = {} }) {
+      // num_ctx MUST be sent: Ollama's default window is small and it silently drops the start of longer prompts.
       const body = { model, messages: toOllama(messages), stream: true, options: { temperature: options.temperature ?? 0.3, num_ctx: options.num_ctx } };
+      if (typeof options.think === 'boolean') body.think = options.think;   // only sent for models that report the 'thinking' capability
       if (tools?.length) body.tools = tools;
       let n = 0;
       for await (const line of streamLines(`${base}/api/chat`, body, { signal })) {
         let j; try { j = JSON.parse(line); } catch { continue; }
         if (j.error) throw new ProviderError(`Ollama: ${j.error}`);
         const msg = j.message || {};
+        if (msg.thinking) yield { type: 'thinking', text: msg.thinking };
         if (msg.content) yield { type: 'token', text: msg.content };
         for (const tc of msg.tool_calls || []) yield { type: 'tool_call', id: `call_${++n}`, name: tc.function?.name, arguments: tc.function?.arguments ?? {} };
         if (j.done) { yield { type: 'done', reason: j.done_reason || 'stop', usage: { prompt_tokens: j.prompt_eval_count, completion_tokens: j.eval_count, eval_ms: j.eval_duration ? Math.round(j.eval_duration / 1e6) : undefined } }; return; }
@@ -117,7 +120,15 @@ function openaiCompatible({ baseUrl = 'http://127.0.0.1:1234/v1', apiKey = '', f
     kind: flavor, baseUrl: base,
     async health() { const t = Date.now(); await fetchJson(`${base}/models`, { timeoutMs: 3000, headers }); return { ok: true, latency_ms: Date.now() - t }; },
     async listModels() { const r = await fetchJson(`${base}/models`, { headers }); return (r.data || []).map(m => ({ id: m.id, details: { owned_by: m.owned_by } })); },
-    async capabilities() { return { tools: null, streaming: true }; }, // not advertised by the protocol; probe with `npm run assistant:bench`
+    // Tool support is not advertised by this protocol (JARVIS calibrates it on first run). The loaded context size is
+    // read where the server exposes it: llama.cpp GET /props, LM Studio GET /api/v0/models/<id>. Best effort.
+    async capabilities(model) {
+      const root = base.replace(/\/v1$/, '');
+      let context_length = null;
+      if (flavor === 'llamacpp') { const p = await fetchJson(`${root}/props`, { timeoutMs: 3000, headers }).catch(() => null); context_length = p?.default_generation_settings?.n_ctx ?? p?.n_ctx ?? null; }
+      if (flavor === 'lmstudio' && model) { const m = await fetchJson(`${root}/api/v0/models/${encodeURIComponent(model)}`, { timeoutMs: 3000, headers }).catch(() => null); context_length = m?.loaded_context_length ?? null; }
+      return { tools: null, thinking: null, streaming: true, context_length };
+    },
     async *chat({ model, messages, tools, signal, options = {} }) {
       const body = { model, messages: toOpenAI(messages), stream: true, temperature: options.temperature ?? 0.3 };
       if (tools?.length) { body.tools = tools; body.tool_choice = 'auto'; }
@@ -132,6 +143,8 @@ function openaiCompatible({ baseUrl = 'http://127.0.0.1:1234/v1', apiKey = '', f
         if (j.usage) usage = j.usage;
         const ch = j.choices?.[0]; if (!ch) continue;
         const d = ch.delta || {};
+        const reasoning = d.reasoning_content ?? d.reasoning;   // llama.cpp --reasoning-format, LM Studio, vLLM
+        if (reasoning) yield { type: 'thinking', text: reasoning };
         if (d.content) yield { type: 'token', text: d.content };
         for (const tc of d.tool_calls || []) {
           const k = tc.index ?? 0; const p = pending.get(k) || { id: tc.id, name: '', args: '' };
@@ -161,7 +174,7 @@ function mock({ script = [], delayMs = 5, fail = null, models = ['mock-jarvis'] 
     kind: 'mock', baseUrl: 'mock://', state,
     async health() { if (fail === 'offline') throw new ProviderError('Cannot reach mock://: offline', { code: 'ECONNREFUSED', retryable: true }); return { ok: true, latency_ms: 0 }; },
     async listModels() { if (fail === 'offline') throw new ProviderError('offline', { code: 'ECONNREFUSED' }); return models.map(id => ({ id, size_bytes: 0, details: { family: 'mock' } })); },
-    async capabilities() { return { tools: true, streaming: true }; },
+    async capabilities() { return { tools: true, thinking: false, streaming: true, context_length: 32768 }; },
     setFail(f) { fail = f; },
     async *chat({ messages, tools, signal }) {
       state.calls.push({ messages, tools });

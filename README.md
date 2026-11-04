@@ -16,17 +16,19 @@ Start with **JARVIS_SETUP_WINDOWS.md**, then read JARVIS_ARCHITECTURE.md, JARVIS
 
 ## Run it
 
-Requirements: Node 20+ and PostgreSQL 14+ (with the `pg_trgm` and `pgcrypto` extensions, which ship with Postgres).
+**Windows:** double-click **`Start JARVIS.cmd`**. See `START_HERE.md`. It installs what's missing, starts a built-in database, connects to the model runtime you already have, self-tests it, and opens JARVIS.
+
+**Any OS:** `npm install`, then `npm start`. You need Node 20.12+. No PostgreSQL install is needed: a built-in one is used unless `DATABASE_URL` is set.
 
 ```bash
-cp .env.example .env            # then edit DATABASE_URL if needed
-createdb nexus && createdb nexus_test
 npm install
-npm run db:migrate              # apply migrations (npm run db:rollback to undo the last one)
-npm start                       # http://127.0.0.1:3000
 ```
 
-Bring in your own data (optional). Export records to JSONL, one per line, in this shape: `{id:"gmail:<msgid>", source:"gmail|calendar|drive|manual", sender, subject, body, date, direction:"in|out", meta:{to:[...]}}`. Then run:
+```bash
+npm start            # http://127.0.0.1:3000  (JARVIS at /jarvis.html)
+```
+
+Bring in your own data (optional). Export records to JSONL, one per line: `{id:"gmail:<msgid>", source:"gmail|calendar|drive|manual", sender, subject, body, date, direction:"in|out", meta:{to:[...]}}`. Then run:
 
 ```bash
 npm run import -- path/to/corpus.jsonl   # idempotent; runs rules + radar
@@ -58,7 +60,7 @@ npm run import -- path/to/corpus.jsonl   # idempotent; runs rules + radar
 ## Measuring it
 
 ```bash
-npm test             # unit + property + API integration tests (wipes TEST_DATABASE_URL)
+npm test             # unit, property, API, assistant and zero-touch startup tests (needs a PostgreSQL for TEST_DATABASE_URL, which it wipes)
 npm run test:e2e     # Chromium: the 10-step definition of done + daily-use UX flows
 npm run validate:intel  # intelligence scenario → eval/intelligence-transcript.md
 npm run eval         # rule precision/recall vs. hand labels → eval/report.md

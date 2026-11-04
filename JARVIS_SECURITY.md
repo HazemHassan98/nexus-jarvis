@@ -28,3 +28,14 @@
 - **Reading is not gated.** The model can read anything in NEXUS, so a compromised model could include record contents in its answer. Nothing leaves your machine unless you point NEXUS at a remote model.
 - **The local runtime is outside NEXUS's control.** If Ollama or LM Studio is exposed on `0.0.0.0`, other devices on your network can use it directly. The discovery script warns about `OLLAMA_HOST=0.0.0.0`.
 - **Not done yet:** a red-team pass against your *actual* model. `npm run assistant:bench` reports how often it attempts injected actions.
+
+## Zero-touch startup controls
+
+| Control | Where |
+|---|---|
+| The built-in PostgreSQL listens on **127.0.0.1 only** (`listen_addresses` forced), uses a random 144-bit password generated on first run (stored in `%LOCALAPPDATA%\NEXUS\db.json`, file mode 0600), and SCRAM authentication | `src/embedded-db.js` |
+| `winget` installs only two fixed packages, from the official winget source: `OpenJS.NodeJS.LTS` and `Microsoft.VCRedist.2015+.x64`. Only when missing. Windows shows its own consent prompt. | `Start JARVIS.cmd` |
+| Starting the runtime runs only `ollama serve` or `lms server start`: fixed argv, no shell, no downloads | `src/main.js` |
+| Auto-selection only *chooses among installed models*. The test suite asserts that no `/api/pull`, `/api/create` or `/api/delete` request is ever made. | `assistant/autoconfig.js`, `test/boot.test.js` |
+| Windows speech recognition gets one argument that varies, a temp-file path NEXUS created with `mkdtemp`. The file is deleted afterwards. Only RIFF/WAVE audio is accepted. | `assistant/winstt.js`, `assistant/index.js` |
+| `.env` can never override variables already set (so a test run can't be pointed at your real data); tests refuse to wipe any database not named `*_test` | `src/env.js`, `test/helpers.js` |
