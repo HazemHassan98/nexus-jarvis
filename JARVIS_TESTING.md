@@ -4,7 +4,7 @@
 
 ## 1. Automated tests (all passing, 2026-11-04)
 
-`npm test`: **60/60**. `npm run test:e2e`: **3/3**. Both were run on PostgreSQL 16 and on the built-in PostgreSQL 18.4.
+`npm test`: **62/62**. `npm run test:e2e`: **3/3**. Both were run on PostgreSQL 16 and on the built-in PostgreSQL 18.4, and in **Cairo and Los Angeles time** (`npm run test:tz`; the browser tests emulate the same timezone). `npm test` also passes on a machine with **no database installed**: the test runner falls back to a throwaway built-in PostgreSQL. The test scripts work in cmd.exe, PowerShell and sh.
 
 ### Zero-touch startup: `test/boot.test.js`
 Runs `node src/main.js` exactly as the launcher does: **no database configured, no model runtime running**.
@@ -32,6 +32,9 @@ Runs `node src/main.js` exactly as the launcher does: **no database configured, 
 | WebSocket | Live state sequence; cross-origin connections refused |
 | Voice plumbing | Sidecar STT/TTS contract; **Windows speech recognition**: WAV in, transcript out, non-WAV refused (415), recognizer errors explained, self-test result reported |
 | HUD | Real counts; **CPU %** measured from per-core counters (works on Windows) |
+
+### Calendar dates in your timezone: `test/dates.test.js`
+The database driver used to turn due dates into "midnight local time", which serialised as the **previous day** anywhere east of UTC. In Cairo, a task due 1 Feb showed and autosaved as 31 Jan. "Today" was also the UTC day, so it was wrong for 2 to 3 hours after local midnight. The tests force Cairo and Los Angeles in child processes and check: midnight boundaries; DST; a due date surviving create → read → autosave unchanged; SQL `current_date`, the briefing date and the dashboard all agreeing on the local day. Run with the fix disabled, the test fails with `2030-01-31T22:00:00.000Z`.
 
 ### Browser (Chromium, fake microphone): `e2e/*.test.js`
 - JARVIS states and streaming, a citation deep link opening NEXUS, the confirm card (nothing changes until "Allow once"), Stop, and push-to-talk. While recording, ● REC shows and the microphone is released afterwards. The browser converts the recording to **16 kHz mono 16-bit WAV**, as Windows' recognizer requires (asserted byte by byte). Sidecar voice output plays real audio; offline → error → recovery.

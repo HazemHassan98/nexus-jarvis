@@ -2,11 +2,12 @@
 const { pool, tx, logEvent } = require('../db');
 const { runRadar } = require('./radar');
 const { listUnresolved } = require('../services');
+const { localDate, addDays, daysUntil } = require('../dates');
 
 async function generateBriefing(now = new Date()) {
   await runRadar(now);
-  const today = now.toISOString().slice(0, 10);
-  const in7 = new Date(now.getTime() + 7 * 86400000).toISOString().slice(0, 10);
+  const today = localDate(now);          // the user's calendar day, not the UTC one
+  const in7 = addDays(today, 7);
   const q = (s, v = []) => pool.query(s, v).then(r => r.rows);
   const [overdue, upcoming, decisions, recs, commitments, counts, unresolvedRecs, unresolved] = await Promise.all([
     q(`SELECT id, title, due_date, priority FROM task WHERE status NOT IN ('done','dropped') AND due_date < $1 ORDER BY priority, due_date LIMIT 10`, [today]),
@@ -29,10 +30,10 @@ async function generateBriefing(now = new Date()) {
   }
   // Priority scoring — transparent: each candidate keeps its reason.
   const cands = [
-    ...overdue.map(t => ({ score: 100 - t.priority * 10, ref: { type: 'task', id: t.id, label: t.title }, why: `overdue since ${String(t.due_date).slice(0, 10)}, P${t.priority}`, rule: 'BRIEF_OVERDUE' })),
-    ...upcoming.map(t => ({ score: 70 - t.priority * 10 - Math.max(0, (new Date(t.due_date) - now) / 86400000), ref: { type: 'task', id: t.id, label: t.title }, why: `due ${new Date(t.due_date).toISOString().slice(0, 10)}, P${t.priority}`, rule: 'BRIEF_DUE_SOON' })),
+    ...overdue.map(t => ({ score: 100 - t.priority * 10, ref: { type: 'task', id: t.id, label: t.title }, why: `overdue since ${localDate(t.due_date)}, P${t.priority}`, rule: 'BRIEF_OVERDUE' })),
+    ...upcoming.map(t => ({ score: 70 - t.priority * 10 - Math.max(0, daysUntil(t.due_date, now)), ref: { type: 'task', id: t.id, label: t.title }, why: `due ${localDate(t.due_date)}, P${t.priority}`, rule: 'BRIEF_DUE_SOON' })),
     ...commitments.filter(x => x.type === 'commitment_by_me' || x.type === 'deadline').map(x => ({ score: 60, ref: { type: x.source_type, id: x.source_id, label: x.label }, why: `untracked ${x.type.replace(/_/g, ' ')}: “${x.text.slice(0, 80)}”`, rule: 'BRIEF_UNTRACKED_COMMITMENT' })),
-    ...decisions.filter(d => d.review_by && new Date(d.review_by) <= now).map(d => ({ score: 55, ref: { type: 'decision', id: d.id, label: d.title }, why: 'decision review date reached', rule: 'BRIEF_DECISION_REVIEW' })),
+    ...decisions.filter(d => d.review_by && localDate(d.review_by) <= today).map(d => ({ score: 55, ref: { type: 'decision', id: d.id, label: d.title }, why: 'decision review date reached', rule: 'BRIEF_DECISION_REVIEW' })),
     ...recs.filter(r => r.priority === 1).map(r => ({ score: 50, ref: r.evidence[0], why: `radar: ${r.title}`, rule: r.rule_id })),
     ...unresolvedRecs.flatMap(r => {
       const st = r.evidence.filter(e => e.role === 'statement'), work = r.evidence.filter(e => e.role === 'open_work');

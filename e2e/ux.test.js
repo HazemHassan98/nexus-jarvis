@@ -10,7 +10,7 @@ test('daily-use flows: interaction counts, undo, autosave, validation, keyboard,
   const url = app.base.replace(/\/api$/, '');
   const proj = (await app.call('POST', '/projects', { name: 'MarkeTrax', description: 'Real estate data' })).body;
   const browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+  const page = await browser.newPage({ viewport: { width: 1360, height: 900 } , ...(process.env.TZ ? { timezoneId: process.env.TZ } : {}) });
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   const q = (s, v = []) => pool.query(s, v).then(r => r.rows);
   try {
@@ -52,6 +52,7 @@ test('daily-use flows: interaction counts, undo, autosave, validation, keyboard,
     await page.locator('#drawer select[name=priority]').selectOption('3');
     await page.locator('#save-state', { hasText: 'Synced' }).waitFor();
     assert.equal((await q('SELECT priority FROM task WHERE id=$1', [t.id]))[0].priority, 3);
+    assert.equal((await q('SELECT due_date::text d FROM task WHERE id=$1', [t.id]))[0].d, t.due_date, 'autosave did not shift the due date (timezone regression)');
     // Title edit saves on blur
     await page.locator('#drawer .title-input').fill('Send the matching spec v2 to the client');
     await page.locator('#drawer textarea[name=description]').click();

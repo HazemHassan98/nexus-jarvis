@@ -25,7 +25,7 @@ Tests and the UX seed server TRUNCATE their database. `test/helpers.js` refuses 
 
 ## Results at time of writing (2026-11-04)
 
-- `npm test`: 51/51 pass. `npm run test:e2e`: 3/3 pass. Migrations 001–003: up → full rollback → up OK. Re-verified from a clean clone (`npm ci`, fresh databases, no private data) on 2026-11-04; `npm run eval` correctly refuses there because the labelled corpus is private.
+- `npm test`: 62/62 pass (also with no database installed, and in Cairo and Los Angeles time via `npm run test:tz`). `npm run test:e2e`: 3/3 pass, also with the server and browser in Cairo time. Earlier: 51/51 + 3/3. Migrations 001–003: up → full rollback → up OK. Re-verified from a clean clone (`npm ci`, fresh databases, no private data) on 2026-11-04; `npm run eval` correctly refuses there because the labelled corpus is private.
 - `npm run eval`: see `eval/report.md`. Sender classification is 72/72, and every rule type scores P = R = 1.00.
 - `npm run backtest`: see `eval/backtest.md`. 6 findings over 24 dated records.
 

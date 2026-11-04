@@ -9,7 +9,7 @@ test('definition of done through the UI', async () => {
   const app = await start();
   const url = app.base.replace(/\/api$/, '');
   const browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+  const page = await browser.newPage({ viewport: { width: 1360, height: 900 } , ...(process.env.TZ ? { timezoneId: process.env.TZ } : {}) });
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   page.on('dialog', d => d.accept(''));
   try {

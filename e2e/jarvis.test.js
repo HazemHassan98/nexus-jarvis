@@ -38,7 +38,7 @@ test('JARVIS: states, citations, confirmation, push-to-talk, voice output, offli
   cfg.setProviderOverride(M);
   const url = app.base.replace(/\/api$/, '');
   const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
-  const ctx = await browser.newContext({ viewport: { width: 1400, height: 880 } });
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 880 } , ...(process.env.TZ ? { timezoneId: process.env.TZ } : {}) });
   await ctx.grantPermissions(['microphone']);
   const page = await ctx.newPage();
   const errors = []; page.on('pageerror', e => errors.push(e.message));

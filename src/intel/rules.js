@@ -2,6 +2,7 @@
 // Every extraction carries rule_id + the exact character span it matched in `subject + "\n" + body`.
 // Rules were derived from FINDINGS.md (real inbox sample). See eval/ for their measured precision/recall.
 const chrono = require('chrono-node');
+const { localDate } = require('../dates');
 
 const AUTOMATED_LOCAL = /^(no-?reply(-[a-z]+)?|noreply(-[a-z]+)?|do-?not-?reply|notifications?|newsletters?(-noreply)?|jobalerts?-noreply|jobs-noreply|alerts?|store|order-update|shipment-tracking|auto-confirm|estatement|tickets|careers|hello|support|uber|linkedin|theoutput|thetip|raycfu|askgta|hiring|mailer-daemon|[a-z0-9-]*jobnotification)$/i;
 const AUTOMATED_DOMAIN = /(shopifyemail\.com|beehiiv\.com|jobs2web\.com|workablemail\.com|em\.linkedin\.com|email\.careers\.|notification\.circle\.so|mail\.thegitcity\.com|recruiting\.)/i;
@@ -25,8 +26,7 @@ function firstMatch(re, text) {
 function parseDue(text, ref) {
   const r = chrono.parse(text, ref ? new Date(ref) : new Date(), { forwardDate: true });
   if (!r.length) return null;
-  const d = r[0].start.date();
-  return d.toISOString().slice(0, 10);
+  return localDate(r[0].start.date());
 }
 
 /** Each rule: { id, type, test(rec, text, sender_class) -> match|null } */
@@ -131,7 +131,7 @@ function extractFromText(text, ref = new Date()) {
   const re = /\b(I('| wi)ll|I will|I need to|I must|I should|I have to|need to|have to|must|todo:?|remember to|don't forget to|follow up (with|on))\s[^.\n!?]{3,160}/gi;
   let m;
   while ((m = re.exec(text))) {
-    const due = (() => { const r = chrono.parse(m[0], ref, { forwardDate: true }); return r.length ? r[0].start.date().toISOString().slice(0, 10) : null; })();
+    const due = (() => { const r = chrono.parse(m[0], ref, { forwardDate: true }); return r.length ? localDate(r[0].start.date()) : null; })();
     out.push({ rule_id: 'TEXT_COMMIT_v1', type: 'commitment_by_me', text: m[0].trim(), span_start: m.index, span_end: m.index + m[0].length, due_date: due, meta: {} });
     if (out.length >= 10) break;
   }

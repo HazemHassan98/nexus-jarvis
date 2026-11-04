@@ -29,4 +29,6 @@ The first start takes a few minutes. Later starts take seconds. Your browser the
 - **Settings → Status** shows what was set up and why, and has **Run self-test**.
 - More detail: `JARVIS_SETUP_WINDOWS.md` → Troubleshooting.
 
+**To remove NEXUS completely:** delete this folder and `%LOCALAPPDATA%\NEXUS` (your data). Nothing else is installed except Node.js and the Visual C++ runtime, if the launcher added them.
+
 **Other systems (macOS/Linux):** `npm install && npm start` does the same, except the Windows-only parts (winget, Windows speech).

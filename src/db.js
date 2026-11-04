@@ -1,8 +1,16 @@
 require('./env');
-const { Pool } = require('pg');
+const { Pool, types } = require('pg');
+const { localTimeZone } = require('./dates');
+// DATE columns come back as plain 'YYYY-MM-DD' strings. The driver's default turns them into "midnight local time"
+// Date objects, which serialise to the PREVIOUS day anywhere east of UTC (e.g. a task due 5 Feb shows as 4 Feb in Cairo).
+types.setTypeParser(1082, v => v);
 const url = process.env.DATABASE_URL || 'postgres://nexus:nexus@localhost:5432/nexus';
 const pool = new Pool({ connectionString: url, max: 10 });
 pool.on('error', (e) => console.error('[db] idle client error', e.message));
+// Every session runs in this machine's timezone, so SQL's current_date agrees with "today" in the app.
+// (Queries issued here run before any other query on the new connection.)
+const TZ = localTimeZone();
+pool.on('connect', c => { c.query('SELECT set_config($1, $2, false)', ['TimeZone', TZ]).catch(e => console.error(`[db] could not set timezone ${TZ}: ${e.message}`)); });
 
 async function tx(fn) {
   const client = await pool.connect();

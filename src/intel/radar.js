@@ -4,7 +4,8 @@ const { pool, tx, logEvent } = require('../db');
 const { listUnresolved } = require('../services');
 
 const DAY = 86400000;
-const fmtDate = d => (d ? new Date(d).toISOString().slice(0, 10) : '?');
+const { localDate } = require('../dates');
+const fmtDate = d => (d ? localDate(d) : '?');
 
 const RADAR_RULES = [
   {

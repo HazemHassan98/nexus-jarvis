@@ -8,8 +8,11 @@ const view = $('#view');
 const TYPE_LABEL = { project: 'Project', task: 'Task', note: 'Note', idea: 'Idea', decision: 'Decision', inbox_item: 'Inbox', source_record: 'Source' };
 const TYPE_ICON = { project: '▤', task: '☐', note: '✎', idea: '✦', decision: '⚖', inbox_item: '⇣', source_record: '✉' };
 const PLURAL = { project: 'projects', task: 'tasks', note: 'notes', decision: 'decisions' };
-const today = () => new Date().toISOString().slice(0, 10);
-const fmtDate = d => { if (!d) return ''; const x = new Date(d); const s = String(d).slice(0, 10); const diff = Math.round((new Date(s) - new Date(today())) / 864e5);
+// Calendar dates are local: never derive "today" from toISOString() (that is the UTC day).
+const ymd = x => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+const today = () => ymd(new Date());
+const asLocalDate = d => { const s = String(d); return /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10)) : new Date(d); };
+const fmtDate = d => { if (!d) return ''; const x = asLocalDate(d); const t = asLocalDate(today()); const diff = Math.round((Date.UTC(x.getFullYear(), x.getMonth(), x.getDate()) - Date.UTC(t.getFullYear(), t.getMonth(), t.getDate())) / 864e5);
   if (diff === 0) return 'Today'; if (diff === 1) return 'Tomorrow'; if (diff === -1) return 'Yesterday';
   return x.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: x.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined }); };
 const ago = d => { const s = (Date.now() - new Date(d)) / 1000; if (s < 60) return 'just now'; if (s < 3600) return Math.floor(s / 60) + 'm ago'; if (s < 86400) return Math.floor(s / 3600) + 'h ago'; return Math.floor(s / 86400) + 'd ago'; };
@@ -584,7 +587,7 @@ document.addEventListener('click', e => {
   const hr = e.target.closest('[data-href]'); if (hr) location.hash = hr.dataset.href;
 });
 const sendFeedback = safe(async (id, status, reason) => {
-  const until = status === 'snoozed' ? new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10) : undefined;
+  const until = status === 'snoozed' ? ymd(new Date(Date.now() + 7 * 864e5)) : undefined;
   await api('POST', `/recommendations/${id}/feedback`, { status, reason: reason || undefined, snoozed_until: until });
   toast(`Marked ${status}`, false, status === 'open' ? null : { label: 'Undo', run: safe(async () => { await api('POST', `/recommendations/${id}/feedback`, { status: 'open' }); refreshBadges(); route(); }) });
   refreshBadges(); route();

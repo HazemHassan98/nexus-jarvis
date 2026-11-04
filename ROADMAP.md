@@ -29,12 +29,12 @@ Ordered by how much each item improves the core loop. Each item states what it w
 - Search uses `english` stemming for user records and `simple` for imported mail. Mixed Arabic/English text works through `simple` but isn't stemmed.
 - "Related" suggestions are word overlap only.
 
-## Needs the owner (cannot be done from the build session)
+## Optional quality work (nothing here is required to use NEXUS)
 
-- Confirm the golden labels (the judgment calls are listed in TESTING.md), then run the 30-day hold-out eval.
-- Mark each backtest finding as slipped or not slipped.
-- Run JARVIS against your real model: `scripts\windows\discover.ps1`, then `npm run assistant:bench`, then the 8-step check in JARVIS_TESTING.md.
-- Push the repository to GitHub and open the pull request. No remote is attached yet.
+- Confirm the builder's golden labels (judgment calls listed in TESTING.md) and run a 30-day hold-out eval of the mail rules.
+- Mark each backtest finding as slipped or not slipped, to measure the radar's early warning.
+- Put the code on GitHub and open a pull request. The full history is in the delivered `.bundle` file.
+- JARVIS needs no manual check: it self-tests your model and voice on first start (Settings → Status).
 
 ## JARVIS next steps
 

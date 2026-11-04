@@ -37,7 +37,7 @@ async function retrieve(message, { limit = 10 } = {}) {
   }
   if (intents.includes('deadlines')) {
     const rows = (await pool.query(`SELECT t.id, t.title, t.due_date, t.priority, p.name project FROM task t LEFT JOIN project p ON p.id=t.project_id WHERE t.status NOT IN ('done','dropped') AND t.due_date IS NOT NULL AND t.due_date <= current_date + 14 ORDER BY t.due_date LIMIT 8`)).rows;
-    for (const t of rows) add('task', t.id, t.title, `Task due ${String(t.due_date.toISOString?.() || t.due_date).slice(0, 10)}, P${t.priority}${t.project ? `, ${t.project}` : ''}`);
+    for (const t of rows) add('task', t.id, t.title, `Task due ${t.due_date}, P${t.priority}${t.project ? `, ${t.project}` : ''}`);
   }
   if (intents.includes('recommendations') || intents.includes('priorities')) {
     for (const r of (await radar.listRecs('open')).slice(0, 4)) { const e = r.evidence[0]; if (e) add(e.type, e.id, e.label, `Radar (${r.rule_id}, P${r.priority}): ${r.title}. Suggested: ${r.suggested_action}`); }

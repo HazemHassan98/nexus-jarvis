@@ -150,7 +150,7 @@ async function convertInbox(id, target, fields = {}) {
       let due = fields.due_date || null;
       if (due === null && fields.due_date === undefined) {
         const r = chrono.parse(item.content, new Date(), { forwardDate: true })[0];
-        if (r) { due = r.start.date().toISOString().slice(0, 10); parsed = { due_date: due, from_text: r.text }; }
+        if (r) { due = require('./dates').localDate(r.start.date()); parsed = { due_date: due, from_text: r.text }; }
       }
       row = (await c.query(`INSERT INTO task (title, description, priority, due_date, project_id, origin_inbox_id, origin_source_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,

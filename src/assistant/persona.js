@@ -20,7 +20,7 @@ function systemPrompt({ persona = {}, today = new Date(), toolMode, toolsText = 
     `You are ${name}, the user's personal assistant inside NEXUS, running on a local model on the user's own computer.`,
     `Personality: ${style}`,
     RULES,
-    `Today is ${today.toISOString().slice(0, 10)} (${today.toLocaleDateString('en-US', { weekday: 'long' })}).`,
+    `Today is ${require('../dates').localDate(today)} (${today.toLocaleDateString('en-US', { weekday: 'long' })}), local time ${today.toTimeString().slice(0, 5)}.`,
     toolMode === 'prompt' ? toolsText : toolMode === 'off' ? 'Tools are disabled; answer from the records only.' : 'You can call tools to look things up or (with confirmation) make changes. Prefer the NEXUS RECORDS block when it already answers the question.',
     context,
   ].filter(Boolean).join('\n\n');

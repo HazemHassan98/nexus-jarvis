@@ -129,7 +129,7 @@ function createApp() {
   }));
   app.get('/api/dashboard', h(async () => {
     const q = (s, v) => pool.query(s, v).then(r => r.rows);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = require('./dates').localDate();
     const [overdue, upcoming, projects, ideas, decisions, recs, week, counts] = await Promise.all([
       q(`SELECT id, title, due_date, priority, project_id FROM task WHERE status NOT IN ('done','dropped') AND due_date < $1 ORDER BY due_date LIMIT 10`, [today]),
       q(`SELECT id, title, due_date, priority, project_id FROM task WHERE status NOT IN ('done','dropped') AND due_date >= $1 ORDER BY due_date, priority LIMIT 10`, [today]),

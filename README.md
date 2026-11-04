@@ -12,7 +12,7 @@ All features work without AI credentials. An optional AI provider can be plugged
 - changes need your click
 - push-to-talk voice through a local sidecar
 
-Start with **JARVIS_SETUP_WINDOWS.md**, then read JARVIS_ARCHITECTURE.md, JARVIS_SECURITY.md and JARVIS_TESTING.md.
+Start with **START_HERE.md** (one double-click). Details: JARVIS_SETUP_WINDOWS.md, JARVIS_ARCHITECTURE.md, JARVIS_SECURITY.md, JARVIS_TESTING.md.
 
 ## Run it
 
@@ -60,7 +60,8 @@ npm run import -- path/to/corpus.jsonl   # idempotent; runs rules + radar
 ## Measuring it
 
 ```bash
-npm test             # unit, property, API, assistant and zero-touch startup tests (needs a PostgreSQL for TEST_DATABASE_URL, which it wipes)
+npm test             # unit, property, API, assistant, startup and date tests — nothing to install (uses a throwaway built-in PostgreSQL if none is configured)
+npm run test:tz      # the same suite in Cairo and Los Angeles time (date bugs are invisible in UTC)
 npm run test:e2e     # Chromium: the 10-step definition of done + daily-use UX flows
 npm run validate:intel  # intelligence scenario → eval/intelligence-transcript.md
 npm run eval         # rule precision/recall vs. hand labels → eval/report.md
