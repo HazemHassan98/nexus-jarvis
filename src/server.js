@@ -91,7 +91,8 @@ function createApp() {
   app.get('/api/related/:type/:id', h(req => svc.related(refType.parse(req.params.type), uuid.parse(req.params.id))));
   app.get('/api/records/:type/:id', h(req => svc.get(refType.parse(req.params.type), uuid.parse(req.params.id))));
 
-  app.get('/api/search', h(req => svc.searchAll(z.string().max(500).parse(req.query.q || ''))));
+  app.get('/api/search', h(req => svc.searchAll(z.string().max(500).parse(req.query.q || ''), { types: req.query.types ? z.array(refType).parse(String(req.query.types).split(',')) : undefined })));
+  app.get('/api/unresolved', h(req => svc.listUnresolved({ project_id: req.query.project_id ? uuid.parse(req.query.project_id) : null })));
 
   app.get('/api/extractions', h(req => svc.listExtractions({ status: z.enum(['proposed', 'accepted', 'rejected']).parse(req.query.status || 'proposed') })));
   app.post('/api/extractions/:id/accept', h(req => svc.decideExtraction(uuid.parse(req.params.id), true, z.object({ title: z.string().trim().min(1).max(500).optional(), project_id: uuid.nullable().optional(), due_date: date.optional(), priority: pri.optional() }).parse(req.body || {}))));

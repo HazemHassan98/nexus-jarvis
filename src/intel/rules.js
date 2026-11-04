@@ -138,4 +138,28 @@ function extractFromText(text, ref = new Date()) {
   return out;
 }
 
-module.exports = { RULES, runRules, classifySender, extractFromText, textOf };
+/**
+ * Statements that something is NOT done / NOT decided, written in the user's own notes and decisions.
+ * Captures the sentence containing the marker. Topic words are computed later in Postgres (stemmed).
+ */
+const UNRESOLVED_MARKERS = [
+  /\b(has|have|had|is|are|was|were)\s+not\s+(yet\s+)?(been\s+)?(implemented|built|decided|designed|started|resolved|finished|done|defined|agreed)\b/i,
+  /\bnot\s+yet\s+(been\s+)?(implemented|built|decided|designed|started|resolved|finished|done|defined|agreed)\b/i,
+  /\b(is|are|remains?|still)\s+(still\s+)?(unresolved|undecided|unclear|open|pending|unknown|tbd)\b/i,
+  /\b(open question|to be decided|tbd|unresolved)\b/i,
+];
+function extractUnresolved(text) {
+  const out = [];
+  const re = /[^.!?\n]+[.!?]?/g; let m;
+  while ((m = re.exec(text))) {
+    const sentence = m[0];
+    if (!UNRESOLVED_MARKERS.some(r => r.test(sentence))) continue;
+    const lead = sentence.length - sentence.trimStart().length;
+    const t = sentence.trim().replace(/[.!?]$/, '');
+    if (out.some(o => o.text.toLowerCase() === t.toLowerCase())) continue;   // same sentence in title + body
+    out.push({ rule_id: 'UNRESOLVED_v1', type: 'unresolved', text: t, span_start: m.index + lead, span_end: m.index + lead + t.length, due_date: null, meta: {} });
+  }
+  return out;
+}
+
+module.exports = { RULES, runRules, classifySender, extractFromText, extractUnresolved, textOf };

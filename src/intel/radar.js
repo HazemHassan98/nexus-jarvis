@@ -1,6 +1,7 @@
 // Opportunity Radar: deterministic rules over stored records. Each finding cites evidence records.
 // Findings are phrased as observations + suggestions, never as facts about the world beyond the data.
 const { pool, tx, logEvent } = require('../db');
+const { listUnresolved } = require('../services');
 
 const DAY = 86400000;
 const fmtDate = d => (d ? new Date(d).toISOString().slice(0, 10) : '?');
@@ -139,6 +140,50 @@ const RADAR_RULES = [
     },
   },
   {
+    // Statements in the user's own notes/decisions that something is not done/decided, clustered by shared topic words
+    // within a project, joined to (a) open tasks that cover the topic and (b) already-decided decisions on the topic.
+    id: 'UNRESOLVED_TOPIC_v1',
+    async run(c) {
+      const items = await listUnresolved({}, c);
+      const groups = new Map();
+      for (const u of items) { const k = u.project_id || 'none'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(u); }
+      const out = [];
+      for (const [pk, us] of groups) {
+        // union-find over shared topic lexemes
+        const parent = us.map((_, i) => i), f = i => (parent[i] === i ? i : (parent[i] = f(parent[i])));
+        for (let i = 0; i < us.length; i++) for (let j = i + 1; j < us.length; j++) if (us[i].topics.some(t => us[j].topics.includes(t))) parent[f(i)] = f(j);
+        const clusters = new Map(); us.forEach((u, i) => { const r = f(i); if (!clusters.has(r)) clusters.set(r, []); clusters.get(r).push(u); });
+        for (const cl of clusters.values()) {
+          const topics = [...new Set(cl.flatMap(u => u.topics))];
+          if (!topics.length) continue;
+          const tq = topics.map(t => `'${t.replace(/'/g, "''")}'`).join(' | ');
+          const scope = pk === 'none' ? 'project_id IS NULL' : 'project_id = $2';
+          const args = pk === 'none' ? [tq] : [tq, pk];
+          const own = new Set(cl.map(u => u.record.id));
+          const tasks = (await c.query(`SELECT id, title, ts_rank(tsv, to_tsquery('simple', $1)) r FROM task WHERE status NOT IN ('done','dropped') AND ${scope} AND tsv @@ to_tsquery('simple', $1) ORDER BY r DESC, created_at LIMIT 3`, args)).rows;
+          const decided = (await c.query(`SELECT id, title FROM decision WHERE status = 'decided' AND ${scope} AND tsv @@ to_tsquery('simple', $1) ORDER BY decided_at NULLS LAST`, args)).rows.filter(d => !own.has(d.id));
+          const proj = pk === 'none' ? null : (await c.query('SELECT name FROM project WHERE id=$1', [pk])).rows[0]?.name;
+          const quotes = cl.slice(0, 2).map(u => `“${u.text}”`).join(' and ');
+          const constraint = decided.length ? ` Already decided and still binding: ${decided.map(d => `“${d.title}”`).join(', ')}.` : '';
+          out.push({
+            key: `${pk}:${cl.map(u => u.id).sort().join(',')}`, priority: 2,
+            title: `Unresolved${proj ? ` in ${proj}` : ''}: ${cl[0].text}`,
+            explanation: `Your own records state this is not done: ${quotes}${cl.length > 2 ? ` (+${cl.length - 2} more)` : ''}. Shared topic words: ${topics.join(', ')}.${constraint} ${tasks.length ? `${tasks.length} open task(s) cover the topic.` : 'No open task covers the topic.'}`,
+            suggested_action: tasks.length
+              ? `Start “${tasks[0].title}”${decided.length ? `, designing within ${decided.map(d => `“${d.title}”`).join(', ')}` : ''}; when it is done, update the records that say it is unresolved.`
+              : `No open task covers this — create a task to resolve it${decided.length ? `, respecting ${decided.map(d => `“${d.title}”`).join(', ')}` : ''}.`,
+            evidence: [
+              ...cl.map(u => ({ type: u.record.type, id: u.record.id, label: u.record.label, role: 'statement' })),
+              ...tasks.map(t => ({ type: 'task', id: t.id, label: t.title, role: 'open_work' })),
+              ...decided.map(d => ({ type: 'decision', id: d.id, label: d.title, role: 'decided_constraint' })),
+            ],
+          });
+        }
+      }
+      return out;
+    },
+  },
+  {
     id: 'PRIORITY_CONFLICT_v1',
     async run(c) {
       const rows = (await c.query(`
@@ -156,21 +201,24 @@ const RADAR_RULES = [
 ];
 
 /** Runs all rules, upserts by fingerprint, resolves open recs whose condition no longer holds. Respects dismiss/snooze. */
+// Operational switch for noisy rules: NEXUS_DISABLE_RULES=RULE_A,RULE_B
+const activeRules = () => { const off = new Set((process.env.NEXUS_DISABLE_RULES || '').split(',').map(x => x.trim()).filter(Boolean)); return RADAR_RULES.filter(r => !off.has(r.id)); };
 async function runRadar(now = new Date()) {
   return tx(async c => {
     const seen = new Set(); let created = 0;
-    for (const rule of RADAR_RULES) {
+    for (const rule of activeRules()) {
       for (const f of await rule.run(c, now)) {
         const fp = `${rule.id}:${f.key}`; seen.add(fp);
         const r = await c.query(`
           INSERT INTO recommendation (rule_id, fingerprint, title, explanation, priority, suggested_action, evidence)
           VALUES ($1,$2,$3,$4,$5,$6,$7)
-          ON CONFLICT (fingerprint) DO UPDATE SET title=EXCLUDED.title, explanation=EXCLUDED.explanation, evidence=EXCLUDED.evidence, last_seen_at=now(),
+          ON CONFLICT (fingerprint) DO UPDATE SET title=EXCLUDED.title, explanation=EXCLUDED.explanation, evidence=EXCLUDED.evidence, suggested_action=EXCLUDED.suggested_action, priority=EXCLUDED.priority, last_seen_at=now(),
+            updated_at = CASE WHEN recommendation.suggested_action IS DISTINCT FROM EXCLUDED.suggested_action OR recommendation.evidence IS DISTINCT FROM EXCLUDED.evidence THEN now() ELSE recommendation.updated_at END,
             status = CASE WHEN recommendation.status='resolved' THEN 'open'
                           WHEN recommendation.status='snoozed' AND recommendation.snoozed_until <= $8::date THEN 'open'
                           ELSE recommendation.status END
           RETURNING (xmax = 0) AS inserted`,
-          [rule.id, fp, f.title, f.explanation, f.priority, f.suggested_action, JSON.stringify(f.evidence), now]);
+          [rule.id, fp, f.title, f.explanation, f.priority, f.suggested_action, JSON.stringify(f.evidence.map(e => ({ ...e, kind: 'record' }))), now]);
         if (r.rows[0].inserted) created++;
       }
     }
@@ -180,9 +228,10 @@ async function runRadar(now = new Date()) {
   });
 }
 
+const withProvenance = r => ({ ...r, provenance: { kind: 'interpretation', generator: 'rule', rule_id: r.rule_id } });
 async function listRecs(status) {
   const where = status ? 'WHERE status = $1' : `WHERE status IN ('open','snoozed','accepted')`;
-  return (await pool.query(`SELECT * FROM recommendation ${where} ORDER BY status='open' DESC, priority, created_at DESC`, status ? [status] : [])).rows;
+  return (await pool.query(`SELECT * FROM recommendation ${where} ORDER BY status='open' DESC, priority, created_at DESC`, status ? [status] : [])).rows.map(withProvenance);
 }
 
 async function feedback(id, { status, reason, snoozed_until }) {

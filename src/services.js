@@ -1,6 +1,6 @@
 // Domain operations. Every mutation runs in a transaction and appends an activity_event.
 const { pool, tx, logEvent, touchProject } = require('./db');
-const { runRules, extractFromText } = require('./intel/rules');
+const { runRules, extractFromText, extractUnresolved } = require('./intel/rules');
 
 const TABLES = { project: 'project', task: 'task', note: 'note', decision: 'decision', inbox_item: 'inbox_item', source_record: 'source_record' };
 const EDITABLE = {
@@ -28,7 +28,7 @@ async function create(type, data) {
     const row = (await c.query(q, vals)).rows[0];
     await logEvent(c, type, row.id, 'created', { fields: all });
     await touchProject(c, row.project_id);
-    if (type === 'note') await proposeFromText(c, 'note', row.id, `${row.title}\n${row.body}`);
+    if (RECORD_TEXT[type]) await proposeFromText(c, type, row.id, RECORD_TEXT[type](row));
     return row;
   });
 }
@@ -45,6 +45,7 @@ async function update(type, id, data) {
     const row = (await c.query(`UPDATE ${TABLES[type]} SET ${sets.join(',')}, updated_at=now() WHERE id=$1 RETURNING *`, [id, ...cols.map(k => data[k])])).rows[0];
     const diff = {}; for (const k of cols) if (String(before[k]) !== String(row[k])) diff[k] = { from: before[k], to: row[k] };
     await logEvent(c, type, id, 'updated', { diff });
+    if (RECORD_TEXT[type] && RECORD_TEXT[type](before) !== RECORD_TEXT[type](row)) await proposeFromText(c, type, id, RECORD_TEXT[type](row), true);
     await touchProject(c, row.project_id || before.project_id);
     return row;
   });
@@ -79,15 +80,51 @@ async function list(type, { status, project_id, limit = 200 } = {}) {
   return rows;
 }
 
-// ---------- Inbox / capture ----------
-async function proposeFromText(c, kind, id, text) {
-  for (const e of extractFromText(text)) {
+// ---------- Extraction from the user's own text ----------
+/** The exact text rules run over for each record type. Spans index into this string. */
+const RECORD_TEXT = {
+  note: r => `${r.title}\n${r.body || ''}`,
+  decision: r => [r.title, r.context, r.options, r.outcome, r.reasoning].map(x => x || '').join('\n'),
+  inbox: r => r.content,
+};
+const FK = { note: 'note_id', decision: 'decision_id', inbox: 'inbox_item_id' };
+/** (Re)propose extractions. On edit, stale *proposed* items are replaced; accepted/rejected ones are history and kept. */
+async function proposeFromText(c, kind, id, text, refresh = false) {
+  if (refresh) await c.query(`DELETE FROM extraction WHERE ${FK[kind]} = $1 AND status = 'proposed'`, [id]);
+  const found = [...(kind === 'decision' ? [] : extractFromText(text)), ...extractUnresolved(text)];
+  for (const e of found) {
     await c.query(
-      `INSERT INTO extraction (${kind === 'note' ? 'note_id' : 'inbox_item_id'}, rule_id, type, text, span_start, span_end, due_date, meta)
+      `INSERT INTO extraction (${FK[kind]}, rule_id, type, text, span_start, span_end, due_date, meta)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
       [id, e.rule_id, e.type, e.text, e.span_start, e.span_end, e.due_date, e.meta]);
   }
 }
+const recordText = (type, row) => (type === 'inbox_item' ? RECORD_TEXT.inbox : RECORD_TEXT[type])(row);
+
+/** Unresolved statements found in notes/decisions/captures, with their topic words (stemmed lexemes minus status words). */
+const STATUS_WORDS = ['implement', 'yet', 'unresolv', 'resolv', 'still', 'remain', 'open', 'pend', 'undecid', 'decid', 'tbd', 'question', 'built', 'build', 'start', 'done', 'unclear', 'clear', 'unknown', 'finish', 'design', 'defin', 'agre', 'need'];
+async function listUnresolved({ project_id } = {}, c = pool) {
+  const rows = (await c.query(`
+    SELECT e.id, e.text, e.span_start, e.span_end, e.rule_id,
+      CASE WHEN e.note_id IS NOT NULL THEN 'note' WHEN e.decision_id IS NOT NULL THEN 'decision' ELSE 'inbox_item' END AS record_type,
+      coalesce(e.note_id, e.decision_id, e.inbox_item_id) AS record_id,
+      coalesce(n.project_id, d.project_id) AS project_id,
+      coalesce(n.title, d.title, left(i.content, 80)) AS label,
+      array(SELECT l FROM unnest(tsvector_to_array(to_tsvector('english', e.text))) l WHERE NOT l = ANY($2) ORDER BY l) AS topics,
+      n.title n_title, n.body n_body, d.title d_title, d.context, d.options, d.outcome, d.reasoning, i.content
+    FROM extraction e LEFT JOIN note n ON n.id = e.note_id LEFT JOIN decision d ON d.id = e.decision_id LEFT JOIN inbox_item i ON i.id = e.inbox_item_id
+    WHERE e.type = 'unresolved' AND e.status = 'proposed' AND (i.id IS NULL OR i.status = 'new')
+      AND ($1::uuid IS NULL OR coalesce(n.project_id, d.project_id) = $1)
+    ORDER BY e.created_at`, [project_id || null, STATUS_WORDS])).rows;
+  return rows.map(r => ({
+    id: r.id, text: r.text, span_start: r.span_start, span_end: r.span_end, topics: r.topics, project_id: r.project_id,
+    record: { type: r.record_type, id: r.record_id, label: r.label },
+    record_text: r.record_type === 'note' ? RECORD_TEXT.note({ title: r.n_title, body: r.n_body }) : r.record_type === 'decision' ? RECORD_TEXT.decision({ title: r.d_title, context: r.context, options: r.options, outcome: r.outcome, reasoning: r.reasoning }) : r.content,
+    provenance: { kind: 'interpretation', generator: 'rule', rule_id: r.rule_id },
+  }));
+}
+
+// ---------- Inbox / capture ----------
 
 async function capture(content) {
   return tx(async c => {
@@ -191,44 +228,69 @@ async function related(type, id) {
   // Suggestions: same-words records not already linked (full-text on this record's own text). Labelled as suggestions, never as links.
   const self = await get(type, id);
   const text = [self.title, self.name, self.subject, self.body, self.content, self.context, self.description].filter(Boolean).join(' ').slice(0, 2000);
-  const suggestions = text ? (await searchAll(text, { mode: 'or', limit: 8 })).filter(s => !(s.type === type && s.id === id) && !linked.some(l => l.id === s.id)).slice(0, 5) : [];
+  const named = text ? (await pool.query(`SELECT 'project' AS type, id, name AS label, 'mentions project name' AS reason FROM project
+      WHERE status <> 'archived' AND length(name) >= 3 AND $1 ~* ('\\m' || regexp_replace(name, '([.^$*+?()\\[\\]{}|\\\\])', '\\\\\\1', 'g') || '\\M')`, [text])).rows : [];
+  const overlap = text ? (await searchAll(text, { mode: 'or', limit: 12 })).map(s => ({ ...s, reason: 'shared words' })) : [];
+  const seenS = new Set();
+  const suggestions = [...named, ...overlap].filter(s => !(s.type === type && s.id === id) && !linked.some(l => l.id === s.id) && !seenS.has(s.id) && seenS.add(s.id)).slice(0, 6);
   return { linked, suggestions };
 }
 
 // ---------- Search ----------
-async function searchAll(q, { mode = 'web', limit = 30 } = {}) {
+/**
+ * Ranked retrieval. Every query word is optional (OR), records matching ALL words get a bonus, and records whose
+ * project's other records cover more of the query get a context boost — so a two-word query finds a decision that
+ * contains only one of the words when its project is about both, ahead of a same-word decision in an unrelated project.
+ * Falls back to trigram similarity for typos.
+ */
+const SEARCH_TYPES = ['project', 'task', 'note', 'decision', 'inbox_item', 'source_record'];
+async function searchAll(q, { mode = 'web', limit = 30, types } = {}) {
   q = String(q || '').trim(); if (!q) return [];
-  // 'or' mode builds an OR query of significant words (used for "related" suggestions).
-  const tsq = mode === 'or'
-    ? `to_tsquery('english', $1)`
-    : `websearch_to_tsquery('english', $1)`;
-  let arg = q;
-  if (mode === 'or') {
-    const words = [...new Set(q.toLowerCase().match(/[a-z][a-z0-9]{3,}/g) || [])].slice(0, 25);
-    if (!words.length) return [];
-    arg = words.join(' | ');
-  }
-  const simple = mode === 'or' ? `to_tsquery('simple', $1)` : `websearch_to_tsquery('simple', $1)`;
+  if (mode === 'or') q = [...new Set(q.toLowerCase().match(/[\p{L}][\p{L}\p{N}]{3,}/gu) || [])].slice(0, 25).join(' ');
+  if (!q) return [];
+  const want = (types && types.length ? types : SEARCH_TYPES).filter(t => SEARCH_TYPES.includes(t));
   const sql = `
-    SELECT * FROM (
-      SELECT 'project' type, id, name label, description snippet, ts_rank(tsv, ${tsq}) rank, updated_at at FROM project WHERE tsv @@ ${tsq}
-      UNION ALL SELECT 'task', id, title, description, ts_rank(tsv, ${tsq}), updated_at FROM task WHERE tsv @@ ${tsq}
-      UNION ALL SELECT 'note', id, title, body, ts_rank(tsv, ${tsq}), updated_at FROM note WHERE tsv @@ ${tsq}
-      UNION ALL SELECT 'decision', id, title, context, ts_rank(tsv, ${tsq}), updated_at FROM decision WHERE tsv @@ ${tsq}
-      UNION ALL SELECT 'inbox_item', id, left(content, 120), content, ts_rank(tsv, ${tsq}), captured_at FROM inbox_item WHERE tsv @@ ${tsq}
-      UNION ALL SELECT 'source_record', id, coalesce(subject,'(no subject)'), left(body, 400), ts_rank(tsv, ${simple}), occurred_at FROM source_record WHERE tsv @@ ${simple}
-    ) r ORDER BY rank DESC, at DESC NULLS LAST LIMIT ${Math.min(limit, 100)}`;
-  let rows = [];
-  try { rows = (await pool.query(sql, [arg])).rows; } catch (e) { if (!/syntax/i.test(e.message)) throw e; }
+    WITH qe AS (
+      SELECT tsvector_to_array(to_tsvector('english', $1)) AS lx, tsvector_to_array(to_tsvector('simple', $1)) AS ls
+    ), q AS (
+      SELECT CASE WHEN cardinality(lx) > 0 THEN to_tsquery('simple', array_to_string(array(SELECT quote_literal(x) FROM unnest(lx) x), ' | ')) END AS orq,
+             CASE WHEN cardinality(lx) > 0 THEN to_tsquery('simple', array_to_string(array(SELECT quote_literal(x) FROM unnest(lx) x), ' & ')) END AS andq,
+             CASE WHEN cardinality(ls) > 0 THEN to_tsquery('simple', array_to_string(array(SELECT quote_literal(x) FROM unnest(ls) x), ' | ')) END AS sorq,
+             CASE WHEN cardinality(ls) > 0 THEN to_tsquery('simple', array_to_string(array(SELECT quote_literal(x) FROM unnest(ls) x), ' & ')) END AS sandq,
+             cardinality(lx) AS n FROM qe
+    ), ctx AS (   -- share of query words present anywhere in each project's own records
+      SELECT p.id AS project_id,
+        (SELECT count(*) FROM unnest((SELECT lx FROM qe)) w WHERE to_tsvector('english', p.name || ' ' || p.description || ' ' ||
+          coalesce((SELECT string_agg(title || ' ' || body, ' ') FROM note WHERE project_id = p.id), '') || ' ' ||
+          coalesce((SELECT string_agg(title || ' ' || context || ' ' || outcome, ' ') FROM decision WHERE project_id = p.id), '') || ' ' ||
+          coalesce((SELECT string_agg(title || ' ' || description, ' ') FROM task WHERE project_id = p.id), '')) @@ to_tsquery('simple', quote_literal(w)))::float
+          / greatest((SELECT n FROM q), 1) AS cover
+      FROM project p
+    ), hits AS (
+      SELECT 'project' type, id, name label, description snippet, tsv, id AS project_id, updated_at at, 'english' cfg FROM project WHERE 'project' = ANY($2)
+      UNION ALL SELECT 'task', id, title, description, tsv, project_id, updated_at, 'english' FROM task WHERE 'task' = ANY($2)
+      UNION ALL SELECT 'note', id, title, body, tsv, project_id, updated_at, 'english' FROM note WHERE 'note' = ANY($2)
+      UNION ALL SELECT 'decision', id, title, coalesce(nullif(outcome, ''), context), tsv, project_id, updated_at, 'english' FROM decision WHERE 'decision' = ANY($2)
+      UNION ALL SELECT 'inbox_item', id, left(content, 120), content, tsv, NULL, captured_at, 'english' FROM inbox_item WHERE 'inbox_item' = ANY($2)
+      UNION ALL SELECT 'source_record', id, coalesce(subject, '(no subject)'), left(body, 400), tsv, NULL, occurred_at, 'simple' FROM source_record WHERE 'source_record' = ANY($2)
+    )
+    SELECT h.type, h.id, h.label, h.snippet, h.at,
+      CASE WHEN h.type = 'source_record' THEN 'imported' ELSE 'user' END AS origin,
+      ts_rank(h.tsv, CASE WHEN h.cfg = 'simple' THEN q.sorq ELSE q.orq END)
+        + CASE WHEN h.tsv @@ (CASE WHEN h.cfg = 'simple' THEN q.sandq ELSE q.andq END) THEN 0.5 ELSE 0 END
+        + 0.3 * coalesce(ctx.cover, 0) AS rank
+    FROM hits h CROSS JOIN q LEFT JOIN ctx ON ctx.project_id = h.project_id
+    WHERE q.orq IS NOT NULL AND h.tsv @@ (CASE WHEN h.cfg = 'simple' THEN q.sorq ELSE q.orq END)
+    ORDER BY rank DESC, at DESC NULLS LAST LIMIT ${Math.min(limit, 100)}`;
+  let rows = (await pool.query(sql, [q, want])).rows;
   if (!rows.length && mode !== 'or') {
-    // Fuzzy fallback for typos / partial words.
     rows = (await pool.query(`
       SELECT * FROM (
         SELECT 'project' type, id, name label, description snippet, similarity(name, $1) rank FROM project
         UNION ALL SELECT 'task', id, title, description, similarity(title, $1) FROM task
         UNION ALL SELECT 'note', id, title, body, similarity(title, $1) FROM note
         UNION ALL SELECT 'decision', id, title, context, similarity(title, $1) FROM decision
-      ) r WHERE rank > 0.2 OR label ILIKE '%' || $1 || '%' ORDER BY rank DESC LIMIT 20`, [q])).rows;
+      ) r WHERE (rank > 0.2 OR label ILIKE '%' || $1 || '%') AND type = ANY($2) ORDER BY rank DESC LIMIT 20`, [q, want])).rows.map(r => ({ ...r, origin: 'user', fuzzy: true }));
   }
   return rows.map(r => ({ ...r, snippet: (r.snippet || '').slice(0, 200) }));
 }
@@ -262,10 +324,10 @@ async function importRecords(records, actor = 'import') {
 async function listExtractions({ status = 'proposed', actionable = true } = {}) {
   const actionableTypes = ['request_to_me', 'commitment_by_me', 'deadline', 'open_issue', 'application_sent', 'rejection', 'interview'];
   return (await pool.query(`
-    SELECT e.*, coalesce(s.subject, left(i.content, 80), n.title) AS source_label,
-           CASE WHEN e.source_record_id IS NOT NULL THEN 'source_record' WHEN e.inbox_item_id IS NOT NULL THEN 'inbox_item' ELSE 'note' END AS source_type,
-           coalesce(e.source_record_id, e.inbox_item_id, e.note_id) AS source_id, s.occurred_at, s.sender
-    FROM extraction e LEFT JOIN source_record s ON s.id = e.source_record_id LEFT JOIN inbox_item i ON i.id = e.inbox_item_id LEFT JOIN note n ON n.id = e.note_id
+    SELECT e.*, coalesce(s.subject, left(i.content, 80), n.title, d.title) AS source_label,
+           CASE WHEN e.source_record_id IS NOT NULL THEN 'source_record' WHEN e.inbox_item_id IS NOT NULL THEN 'inbox_item' WHEN e.note_id IS NOT NULL THEN 'note' ELSE 'decision' END AS source_type,
+           coalesce(e.source_record_id, e.inbox_item_id, e.note_id, e.decision_id) AS source_id, s.occurred_at, s.sender
+    FROM extraction e LEFT JOIN source_record s ON s.id = e.source_record_id LEFT JOIN inbox_item i ON i.id = e.inbox_item_id LEFT JOIN note n ON n.id = e.note_id LEFT JOIN decision d ON d.id = e.decision_id
     WHERE e.status = $1 ${actionable ? 'AND e.type = ANY($2)' : ''}
     ORDER BY coalesce(s.occurred_at, e.created_at) DESC LIMIT 200`, actionable ? [status, actionableTypes] : [status])).rows;
 }
@@ -285,7 +347,7 @@ async function decideExtraction(id, accept, fields = {}) {
       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
       [fields.title || e.text.slice(0, 200), `Extracted by ${e.rule_id}: “${e.text}”`, fields.due_date || e.due_date, fields.priority || 2, fields.project_id || null, e.source_record_id, e.inbox_item_id])).rows[0];
     await c.query(`UPDATE extraction SET status='accepted', task_id=$2 WHERE id=$1`, [id, task.id]);
-    const [st, sid] = e.source_record_id ? ['source_record', e.source_record_id] : e.inbox_item_id ? ['inbox_item', e.inbox_item_id] : ['note', e.note_id];
+    const [st, sid] = e.source_record_id ? ['source_record', e.source_record_id] : e.inbox_item_id ? ['inbox_item', e.inbox_item_id] : e.note_id ? ['note', e.note_id] : ['decision', e.decision_id];
     await c.query(`INSERT INTO relationship (from_type, from_id, to_type, to_id, kind, origin) VALUES ('task',$1,$2,$3,'derived_from',$4) ON CONFLICT DO NOTHING`, [task.id, st, sid, 'rule:' + e.rule_id]);
     await logEvent(c, 'extraction', id, 'accepted', { rule_id: e.rule_id, task_id: task.id });
     await logEvent(c, 'task', task.id, 'created', { from_extraction: id });
@@ -299,4 +361,4 @@ async function activity(limit = 50) {
   return (await pool.query('SELECT * FROM activity_event ORDER BY id DESC LIMIT $1', [Math.min(limit, 200)])).rows;
 }
 
-module.exports = { create, update, remove, get, list, capture, convertInbox, link, unlink, related, searchAll, importRecords, listExtractions, decideExtraction, activity, labels, NotFound, EDITABLE };
+module.exports = { listUnresolved, STATUS_WORDS, recordText, create, update, remove, get, list, capture, convertInbox, link, unlink, related, searchAll, importRecords, listExtractions, decideExtraction, activity, labels, NotFound, EDITABLE };
