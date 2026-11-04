@@ -151,6 +151,7 @@ function createApp() {
     return { overdue, upcoming, projects, ideas, decisions, recs, week: week[0], counts: counts[0], briefing: await briefing.latestBriefing(), ai: { provider: ai.provider().name, enabled: ai.provider().enabled } };
   }));
   app.get('/api/health', h(async () => { await pool.query('SELECT 1'); return { ok: true }; }));
+  require('./assistant').mount(app, h);
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
   app.use(express.static(path.join(__dirname, '..', 'public'), { index: 'index.html' }));
@@ -164,6 +165,16 @@ if (require.main === module) {
     process.exit(1);
   }
   const port = Number(process.env.PORT || 3000);
-  createApp().listen(port, HOST, () => console.log(`NEXUS on http://${HOST}:${port}  auth=${TOKEN ? 'token' : 'off (localhost only)'}`));
+  const server = createServer();
+  server.listen(port, HOST, () => {
+    console.log(`NEXUS on http://${HOST}:${port}  ·  JARVIS on http://${HOST}:${port}/jarvis.html  ·  auth=${TOKEN ? 'token' : 'off (localhost only)'}`);
+    const a = require('./assistant'); a.startScheduler(); a.checkLlm().then(s => console.log(`[jarvis] model: ${s.ok ? `${s.kind} ${s.model} ok` : `not ready — ${s.error}`}`));
+  });
 }
-module.exports = { createApp };
+/** HTTP server = Express app + assistant WebSocket (/ws/assistant). */
+function createServer() {
+  const server = require('http').createServer(createApp());
+  require('./assistant').attachWs(server);
+  return server;
+}
+module.exports = { createApp, createServer };
