@@ -1,0 +1,31 @@
+{
+  "name": "nexus",
+  "version": "1.0.0",
+  "description": "NEXUS — personal intelligence OS (commitment loop over your real data)",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "db:migrate": "node scripts/migrate.js up",
+    "db:rollback": "node scripts/migrate.js down",
+    "import": "node scripts/import.js",
+    "eval": "node scripts/eval.js",
+    "backtest": "node scripts/backtest.js",
+    "test": "DATABASE_URL=${TEST_DATABASE_URL:-postgres://nexus:nexus@localhost:5432/nexus_test} node --test --test-concurrency=1 test/*.test.js",
+    "test:e2e": "DATABASE_URL=${TEST_DATABASE_URL:-postgres://nexus:nexus@localhost:5432/nexus_test} node --test --test-concurrency=1 e2e/*.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "chrono-node": "^2.10.3",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "fast-check": "^4.10.2"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}

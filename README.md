@@ -1,0 +1,60 @@
+# NEXUS
+
+NEXUS is a personal intelligence operating system. It is built around one loop: **capture → extract → commit → surface → close**. Everything you capture, plus whatever you import from your mail and calendar, becomes searchable, linkable records. Deterministic rules then propose tasks, each tied to the exact words they came from. The Opportunity Radar and the Daily Briefing only report what those stored records support, and every claim links back to its evidence.
+
+All features work without AI credentials. An optional AI provider can be plugged in behind the same interface as the rules, and it gets scored by the same eval harness (`src/intel/ai.js`).
+
+## Run it
+
+Requirements: Node 20+ and PostgreSQL 14+ (with the `pg_trgm` and `pgcrypto` extensions, which ship with Postgres).
+
+```bash
+cp .env.example .env            # then edit DATABASE_URL if needed
+createdb nexus && createdb nexus_test
+npm install
+npm run db:migrate              # apply migrations (npm run db:rollback to undo the last one)
+npm start                       # http://127.0.0.1:3000
+```
+
+Bring in your own data (optional). Export records to JSONL, one per line, in this shape: `{id:"gmail:<msgid>", source:"gmail|calendar|drive|manual", sender, subject, body, date, direction:"in|out", meta:{to:[...]}}`. Then run:
+
+```bash
+npm run import -- path/to/corpus.jsonl   # idempotent; runs rules + radar
+```
+
+**Security.** By default the server binds only to `127.0.0.1` with no authentication. If you set `HOST` to anything else, the server **refuses to start** unless `NEXUS_TOKEN` (at least 24 characters) is set. With a token set, every `/api` call requires it, either as a bearer header or via the HttpOnly cookie that the sign-in screen sets. For HTTPS deployments, set `COOKIE_SECURE=1`.
+
+## Use it
+
+| Shortcut | Action |
+|---|---|
+| `C` | Quick capture (`⌘Enter` saves, `⇧⌘Enter` saves as a task) |
+| `⌘K` / `/` | Command palette and global search |
+| `G` then `H I T P N D B R G` | Go to Home / Inbox / Tasks / Projects / Notes / Decisions / Briefing / Radar / Graph |
+| `N` | New item on the current page |
+| `⇧T` | Toggle theme |
+| `Esc` | Close the panel or dialog |
+
+- **Command Center:** today's priorities, overdue tasks, upcoming deadlines, open decisions, active projects, recent captures, recommendations, and weekly progress.
+- **Inbox:** captured items, which you can convert to a task, note, decision or project; the source link is preserved. The **Rule proposals** tab lists rule-detected items to accept or reject.
+- **Knowledge:** notes, ideas, solutions and references. Search uses Postgres full-text with a trigram fallback. Each record has a "related" panel showing explicit links plus *suggested* word-overlap matches, labelled as unconfirmed.
+- **Decisions:** context, options, outcome and reasoning, plus a review date. A decision can't be marked decided without an outcome.
+- **Radar:** each recommendation shows the rule that produced it, an explanation, evidence links, a next action and a status. You can mark it Useful, Snooze or Dismiss (with a reason). Feedback is tallied per rule.
+- **Briefing:** three suggested priorities, each with a stated reason, plus commitments, overdue items, deadlines, decisions and recommendations. If no data exists it refuses to generate, and it never pads the list to three.
+- **Context Graph:** projects, tasks, notes, ideas and decisions, with links and project membership as edges. Click a node to inspect it.
+- **Activity log:** an append-only audit trail of every change. It's enforced by a database trigger.
+
+## Measuring it
+
+```bash
+npm test             # unit + property + API integration tests (wipes TEST_DATABASE_URL)
+npm run test:e2e     # Chromium drives the 10-step definition of done through the UI
+npm run eval         # rule precision/recall vs. hand labels → eval/report.md
+npm run backtest     # replay the corpus day by day → eval/backtest.md
+```
+
+See `TESTING.md` for details and for what these numbers do and do not show.
+
+## Docs
+
+`FINDINGS.md` (what the real data looks like) · `ARCHITECTURE.md` · `DATA_MODEL.md` · `TESTING.md` · `ROADMAP.md`
