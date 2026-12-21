@@ -96,6 +96,7 @@ Inside a container, `127.0.0.1` is the container. NEXUS detects Docker and probe
 | Self-test: tool calling "off" | The model can't call tools reliably. JARVIS still answers from your records, but can't propose changes. A model with tool support (shown as "tools ✓" in the model list) fixes this. |
 | Answer flagged "context window was full" | Load the model with a larger context and enter it in Settings → Context window. |
 | "NEXUS could not start: Cannot connect to the database" with `DATABASE_URL` set | Fix the URL, or remove it to use the built-in database. |
+| "could not create listen socket" / built-in database on a blocked port | Fixed: NEXUS now uses ports below Windows' reserved range (15432 first) and tries the next one if a port is refused. To force one, set `NEXUS_DB_PORTS=15500` in `.env`. |
 | Built-in database won't start | Install the Microsoft Visual C++ Redistributable (x64) — the launcher normally does this — then start again. Data is in `%LOCALAPPDATA%\NEXUS\pgdata`. |
 | 🎙 shows "Windows ✗" | Settings → Status shows the voice self-test error. Add a Windows speech language, or set up the sidecar. |
 | "Microphone permission denied" | Click the lock icon in the address bar → Microphone → Allow. |

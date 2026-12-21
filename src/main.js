@@ -114,7 +114,7 @@ async function windowsVoiceSelfTest() {
   };
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(s, shutdown);   // SIGHUP/SIGBREAK: console window closed on Windows
 })().catch(e => {
-  console.error(`\nNEXUS could not start: ${e.message}\n`);
+  console.error(`\nNEXUS could not start: ${(e && e.message) || String(e || 'unknown error (see the lines above)')}\n`);
   for (const c of children) { try { c.kill(); } catch { /* gone */ } }
   process.exit(1);
 });
